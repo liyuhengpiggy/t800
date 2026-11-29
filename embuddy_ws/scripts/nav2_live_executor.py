@@ -350,6 +350,7 @@ def main():
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--route-request', type=Path, default=None)
     p.add_argument('--progress-output', type=Path, default=None)
+    p.add_argument('--skip-script', action='store_true')
     # Accept and ignore legacy flags passed by route_execution
     p.add_argument('--saved-point', action='store_true')
     p.add_argument('--guided-tour', action='store_true')
@@ -1107,7 +1108,7 @@ def main():
             })
             write_progress(st_idx, 'ARRIVED', f'站点「{st_name}」已到达并停稳', force=True)
 
-            if a.execute and not quit_ev.is_set():
+            if a.execute and not quit_ev.is_set() and not a.skip_script:
                 perform_station_script(point, st_idx)
 
         if all_succeeded and not quit_ev.is_set():

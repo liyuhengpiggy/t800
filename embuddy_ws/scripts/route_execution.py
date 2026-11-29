@@ -4,7 +4,7 @@ from pathlib import Path
 from waypoint_store import WaypointStore
 
 
-def route_snapshot(directory,name,index=None,arrival_mode='saved',from_index=None,*,controller='standard'):
+def route_snapshot(directory,name,index=None,arrival_mode='saved',from_index=None,*,controller='standard',skip_script=False):
     if arrival_mode not in ('saved','tour'):raise ValueError('未知停靠方式')
     if controller not in ('standard','goal_seeking','nav2'):raise ValueError('未知导航控制器')
     store=WaypointStore(directory)
@@ -29,7 +29,7 @@ def route_snapshot(directory,name,index=None,arrival_mode='saved',from_index=Non
             raise ValueError('实机到点容差需为 3–30 厘米、朝向 1–45°')
     return {'route':name,'map_id':store.bundle['map_id'],'map_version':store.bundle['map_version'],
         'map_directory':str(Path(directory).resolve()),'points':points,'selected_index':index,'from_index':from_index,
-        'arrival_mode':arrival_mode,'controller':controller,'arrival_policy':({'position_tolerance_m':.80,'yaw_tolerance_rad':math.radians(25),'hold_sec':1.5} if arrival_mode=='tour' else None),
+        'arrival_mode':arrival_mode,'controller':controller,'skip_script':bool(skip_script),'arrival_policy':({'position_tolerance_m':.80,'yaw_tolerance_rad':math.radians(25),'hold_sec':1.5} if arrival_mode=='tour' else None),
         'coordinate_reference':'LINK_BASE reference model; physical calibration unverified',
         'draft_coordinates_used':any(p.get('status')!='verified' for p in points)}
 
@@ -91,7 +91,7 @@ class RouteExecution:
                 # never from elapsed time or merely issuing a navigation goal.
                 with self.lock:self.data['arrival_events'].append({'point_id':point['id'],'index':index,'at':time.time(),'type':'ARRIVED_AND_STOPPED','final_error':result.get('final_error')})
                 self.save(reason='当前站点已到达并停稳')
-                if not self.custom_runner and self.data.get('execute'):
+                if not self.custom_runner and self.data.get('execute') and not self.data.get('skip_script'):
                     self.perform_station_script(point)
             self.save(state='CANCELLED' if self.cancel.is_set() else 'SUCCEEDED',
                 reason='已请求停车并退出，需显式重新启动' if self.cancel.is_set() else '全部站点已到达并停稳')
@@ -147,6 +147,7 @@ class RouteExecution:
                 '--heading-tolerance',str(arrival.get('yaw_tolerance_rad',math.radians(25))),
                 '--hold-sec',str(arrival.get('hold_sec',1.5)),'--output',str(output)]
             if continuous:nav2_args+=['--route-request',str(Path(self.data['directory'])/'request.json'),'--progress-output',str(progress)]
+            if self.data.get('skip_script'):nav2_args.append('--skip-script')
             if execute:nav2_args.append('--execute')
             shell_cmd='source /home/ubuntu/embuddy_nav2_overlay/env.sh && exec ' + ' '.join(
                 "'" + arg.replace("'","'\"'\"'") + "'" for arg in nav2_args)

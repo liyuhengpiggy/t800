@@ -45,6 +45,15 @@ for(const button of document.querySelectorAll('[data-tab]'))button.addEventListe
 function runtimeActive(){return Boolean(state?.runtime?.active);}
 function busy(){return pending||Boolean(state?.jobs.some(job=>job.state==='queued'||job.state==='running'));}
 function routeSimulation(){return tab==='routes'&&state?.routes_ready&&state?.simulation?.map===state?.selected?state.simulation:null;}
+function firstStationStatus(){
+ const route=activeRoute(),pts=state?.points||[];
+ if(!route||!route.point_ids?.length)return {known:false,ready:false,dist:Infinity,name:'1 号点'};
+ const p1=pts.find(p=>p.id===route.point_ids[0]);
+ const pose=(state?.body&&Number.isFinite(state.body.x))?state.body:(state?.scene?.pose&&Number.isFinite(state.scene.pose.x)?state.scene.pose:null);
+ if(!p1||!pose)return {known:false,ready:false,dist:Infinity,name:p1?.name||'1 号点'};
+ const dist=Math.hypot(pose.x-p1.x,pose.y-p1.y);
+ return {known:true,ready:dist<=1.0,dist,name:p1.name||'1 号点'};
+}
 function updateButtons(){const disabled=!online||busy(),active=runtimeActive(),kind=state?.runtime?.kind;
  $('startMapping').disabled=disabled||active;$('stopMapping').disabled=disabled||!active||kind!=='mapping';
  $('startLocalization').disabled=disabled||active||!state?.selected;$('stopLocalization').disabled=disabled||!active||kind!=='localization';
@@ -56,7 +65,17 @@ function updateButtons(){const disabled=!online||busy(),active=runtimeActive(),k
  $('resumeRoute').disabled=disabled||!activeRoute();$('resumeRoute').hidden=!activeRoute()||activeRoute().status==='recording';
  $('addStop').disabled=disabled||!activeRoute()||!state?.points?.length;$('pointPicker').disabled=disabled||!state?.points?.length;
  const navActive=Boolean(state?.navigation?.active),navReady=!disabled&&state?.navigation_ready&&activeRoute()?.status!=='recording'&&Boolean(activeRoute())&&!routeDirty;
- $('startNavigation').disabled=!navReady||!$('navigationAttended').checked;$('checkNavigation').disabled=!navReady;
+ const attended=$('navigationAttended').checked,fs=firstStationStatus(),isFullRoute=$('navigationTarget').value==='route';
+ const needStageFirst=isFullRoute&&fs.known&&!fs.ready;
+ $('goFirstStation').disabled=!navReady||!attended;
+ $('goFirstStation').className=(needStageFirst?'primary':'secondary')+' wide';
+ $('startNavigation').disabled=!navReady||!attended||needStageFirst;
+ $('startNavigation').className=(needStageFirst?'secondary':'primary')+' wide';
+ $('checkNavigation').disabled=!navReady;
+ if(state?.navigation_ready&&activeRoute()?.status!=='recording'&&!navActive){
+  if(needStageFirst)$('navigationReason').textContent=`请先点击「① 先前往 1 号点就位」（当前距「${fs.name}」${fs.dist.toFixed(1)} m），到位后再开始正式导览`;
+  else if(isFullRoute&&fs.known&&fs.ready)$('navigationReason').textContent=`已就位于「${fs.name}」（距起点 ${fs.dist.toFixed(2)} m），确认通道安全后点击「② 开始正式导览」`;
+ }
  $('navigationTarget').disabled=disabled||navActive;$('navigationAttended').disabled=disabled||navActive;$('arrivalMode').disabled=disabled||navActive;$('navigationController').disabled=disabled||navActive;
  $('stopNavigation').hidden=!navActive;$('stopNavigation').disabled=!online;
  for(const node of document.querySelectorAll('[data-operation-button]'))node.disabled=disabled||node.dataset.extraDisabled==='true';
@@ -177,8 +196,10 @@ function renderSimulation(){const sim=state?.simulation;const labels={MOVING:'�
 }
 $('simulateRoute').addEventListener('click',()=>send('route/simulate',{name:editingRoute}));
 $('navigationAttended').addEventListener('change',updateButtons);
+$('navigationTarget').addEventListener('change',updateButtons);
 function navigationPayload(){const value=$('navigationTarget').value;return {name:editingRoute,...(value==='route'?{}:value.startsWith('from:')?{from_index:Number(value.slice(5))}:{index:Number(value)}),arrival_mode:$('arrivalMode').value,controller:$('navigationController').value,attended:$('navigationAttended').checked};}
 $('checkNavigation').addEventListener('click',()=>send('navigation/check',navigationPayload()));
+$('goFirstStation').addEventListener('click',()=>send('navigation/start',{name:editingRoute,index:1,arrival_mode:$('arrivalMode').value,controller:$('navigationController').value,attended:$('navigationAttended').checked,skip_script:true}));
 $('startNavigation').addEventListener('click',()=>send('navigation/start',navigationPayload()));
 $('stopNavigation').addEventListener('click',()=>send('navigation/stop'));
 $('pauseSimulation').addEventListener('click',()=>send('simulation/pause'));$('resumeSimulation').addEventListener('click',()=>send('simulation/resume'));$('stopSimulation').addEventListener('click',()=>send('simulation/stop'));
