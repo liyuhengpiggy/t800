@@ -1,0 +1,82 @@
+{
+  "streams": {
+    "imu": {
+      "count": 2401,
+      "first": 3562.911454176,
+      "last": 3568.90987152,
+      "nonincreasing_stamps": 0,
+      "last_stamp_ns": 3584302298000,
+      "frame_id": "device0/odom",
+      "host_minus_stamp_sec": 1795674148.3507745,
+      "received_hz": 400.1055382384684
+    },
+    "odometry_hf": {
+      "count": 2401,
+      "first": 3562.911907456,
+      "last": 3568.910094624,
+      "nonincreasing_stamps": 0,
+      "last_stamp_ns": 3584303150000,
+      "frame_id": "device0/odom",
+      "host_minus_stamp_sec": 1795674148.3501446,
+      "received_hz": 400.1208919927998
+    },
+    "cloud/slam": {
+      "count": 62,
+      "first": 3562.914276768,
+      "last": 3568.886213344,
+      "nonincreasing_stamps": 0,
+      "last_stamp_ns": 3584015801000,
+      "frame_id": "device0/odom",
+      "host_minus_stamp_sec": 1795674148.6136289,
+      "points": 25983,
+      "fields": [
+        "x",
+        "y",
+        "z",
+        "rgb"
+      ],
+      "received_hz": 10.214442036297685
+    },
+    "camera0/compressed": {
+      "count": 184,
+      "first": 3562.918155168,
+      "last": 3568.880970112,
+      "nonincreasing_stamps": 0,
+      "last_stamp_ns": 3584276511000,
+      "frame_id": "device0/odom",
+      "host_minus_stamp_sec": 1795674148.347662,
+      "received_hz": 30.690202818408974
+    },
+    "cloud/raw": {
+      "count": 61,
+      "first": 3562.963345984,
+      "last": 3568.827634624,
+      "nonincreasing_stamps": 0,
+      "last_stamp_ns": 3584047082000,
+      "frame_id": "device0/odom",
+      "host_minus_stamp_sec": 1795674148.5237732,
+      "points": 49152,
+      "fields": [
+        "x",
+        "y",
+        "z",
+        "intensity",
+        "confidence",
+        "offset_time"
+      ],
+      "received_hz": 10.231419986858272
+    },
+    "odometry": {
+      "count": 61,
+      "first": 3562.989254816,
+      "last": 3568.863420512,
+      "nonincreasing_stamps": 0,
+      "last_stamp_ns": 3584113575000,
+      "frame_id": "device0/odom",
+      "host_minus_stamp_sec": 1795674148.4930468,
+      "received_hz": 10.214216470069262
+    }
+  },
+  "missing_required": [],
+  "note": "Reception check only; no accuracy or physical synchronization claim."
+}

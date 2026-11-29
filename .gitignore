@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+*.wav
+*.mp3
+*.pcd
+*.mcap
+*.bag
+*.db3
+*.bson
+.dashscope_key
+.zenative_env
+build/
+install/
+log/
+data/
+.DS_Store

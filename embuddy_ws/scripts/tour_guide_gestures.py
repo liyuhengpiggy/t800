@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+"""
+T800 Pro (43-DOF) 导览讲解动作库 + 灵巧手手势 + 语音播报循环脚本
+
+包含 22 个独立可复用的导览动作函数（均整合上肢 13 关节 + 双灵巧手 14 关节），
+循环展示时每个动作前自动通过百炼 qwen3-tts-flash 播报“下一个是XX动作”，
+退出或 Ctrl+C 时自动平滑复位并切回 rl_basic 恢复正常行走。
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+from interface_protocol.msg import (
+    JointMotionPlanRequest,
+    JointMotionPlanState,
+    MotionState,
+    MotionStateRequest,
+)
+
+# =====================================================================
+# 关节索引与默认增益（与官方 t800pro 配置严格一致）
+# =====================================================================
+# [12:腰Yaw, 13..17:左臂5轴, 27..31:右臂5轴, 41:头Pitch, 42:头Yaw]
+UPPER_INDICES = [12, 13, 14, 15, 16, 17, 27, 28, 29, 30, 31, 41, 42]
+LEFT_HAND_INDICES = list(range(20, 27))   # 7 DOF
+RIGHT_HAND_INDICES = list(range(34, 41))  # 7 DOF
+HAND_INDICES = LEFT_HAND_INDICES + RIGHT_HAND_INDICES  # 14 DOF
+ALL_TOUR_INDICES = UPPER_INDICES + HAND_INDICES        # 27 DOF 同步规划
+
+DEFAULT_UPPER_STIFFNESS = [
+    500.0,                        # 12: waist
+    40.0, 40.0, 20.0, 40.0, 20.0, # 13..17: left arm
+    40.0, 40.0, 20.0, 40.0, 20.0, # 27..31: right arm
+    100.0, 100.0,                 # 41..42: head
+]
+DEFAULT_UPPER_DAMPING = [
+    10.0,
+    1.0, 1.0, 1.0, 1.0, 1.0,
+    1.0, 1.0, 1.0, 1.0, 1.0,
+    3.0, 3.0,
+]
+
+HAND_STIFFNESS = [5.0] * 14
+HAND_DAMPING = [0.2] * 14
+
+ALL_STIFFNESS = DEFAULT_UPPER_STIFFNESS + HAND_STIFFNESS
+ALL_DAMPING = DEFAULT_UPPER_DAMPING + HAND_DAMPING
+
+# =====================================================================
+# 灵巧手基础手势预设（左/右各 7 维，严格处于官方 loose_fist 安全限位内）
+# 关节参考：0:拇指侧摆, 1:拇指近节, 2:拇指远节, 3~4:食/中指组, 5~6:无名/小指组
+# =====================================================================
+LEFT_HAND_OPEN = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+RIGHT_HAND_OPEN = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+LEFT_HAND_RELAXED = [-0.20, 0.18, 0.15, -0.22, -0.18, -0.28, -0.22]
+RIGHT_HAND_RELAXED = [0.20, 0.18, 0.15, 0.22, 0.18, 0.28, 0.22]
+
+LEFT_HAND_LOOSE_FIST = [-0.85, 0.62, 0.48, -0.80, -0.58, -0.80, -0.58]
+RIGHT_HAND_LOOSE_FIST = [0.85, 0.62, 0.48, 0.80, 0.58, 0.80, 0.58]
+
+LEFT_HAND_SHAKE_GRIP = [-0.45, 0.35, 0.25, -0.45, -0.35, -0.48, -0.35]
+RIGHT_HAND_SHAKE_GRIP = [0.45, 0.35, 0.25, 0.45, 0.35, 0.48, 0.35]
+
+# 食指指向 / 强调（前指伸直，拇指与后指微收）
+LEFT_HAND_POINT = [-0.70, 0.50, 0.35, 0.0, 0.0, -0.80, -0.58]
+RIGHT_HAND_POINT = [0.70, 0.50, 0.35, 0.0, 0.0, 0.80, 0.58]
+
+# 点赞（拇指伸直，四指轻握）
+LEFT_HAND_THUMBS_UP = [0.0, 0.0, 0.0, -0.80, -0.58, -0.80, -0.58]
+RIGHT_HAND_THUMBS_UP = [0.0, 0.0, 0.0, 0.80, 0.58, 0.80, 0.58]
+
+# 讲解捏合/重点强调（拇指与前指微聚，后指自然微展）
+LEFT_HAND_EXPLAIN = [-0.35, 0.28, 0.20, -0.25, -0.15, -0.12, -0.10]
+RIGHT_HAND_EXPLAIN = [0.35, 0.28, 0.20, 0.25, 0.15, 0.12, 0.10]
+
+# 比耶 / 两点强调（前指组全展，拇指与后指组收拢）
+LEFT_HAND_VICTORY = [-0.75, 0.55, 0.40, 0.0, 0.0, -0.80, -0.58]
+RIGHT_HAND_VICTORY = [0.75, 0.55, 0.40, 0.0, 0.0, 0.80, 0.58]
+
+# 自然站立中立上肢姿态（官方 t800pro/motion_plan_shake_hand.yaml）
+POSE_NEUTRAL = [
+    0.0,                                 # waist
+    0.024, 0.081, -0.001, -0.069, 0.000, # left arm
+    0.028, -0.084, 0.001, -0.066, 0.000, # right arm
+    0.000, 0.000,                        # head
+]
+
+TTS_CACHE_DIR = Path("/tmp/tour_tts_cache")
+
+
+class VoiceSpeaker:
+    """百炼 qwen3-tts-flash 语音播报（带本地 WAV 缓存，重复循环零延迟）"""
+
+    def __init__(self, voice: str = "Cherry", enabled: bool = True):
+        self.voice = voice
+        self.enabled = enabled
+        self.api_key = ""
+        if enabled:
+            key_file = Path.home() / ".dashscope_key"
+            if key_file.is_file():
+                self.api_key = key_file.read_text(encoding="utf-8").strip()
+            else:
+                self.api_key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
+            TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["amixer", "-c", "0", "sset", "PCM", "56"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "150%"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _synthesize_to_file(self, text: str) -> Optional[Path]:
+        digest = hashlib.md5(f"{self.voice}:{text}".encode("utf-8")).hexdigest()[:12]
+        wav_path = TTS_CACHE_DIR / f"{digest}.wav"
+        if wav_path.is_file() and wav_path.stat().st_size > 1000:
+            return wav_path
+        if not self.api_key:
+            print(f"[TTS] 缺少 DASHSCOPE_API_KEY，跳过语音: {text}", flush=True)
+            return None
+        url = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+        body = json.dumps({
+            "model": "qwen3-tts-flash",
+            "input": {"text": text, "voice": self.voice},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            audio_url = data.get("output", {}).get("audio", {}).get("url", "")
+            if not audio_url:
+                print(f"[TTS] 返回无音频地址: {data}", flush=True)
+                return None
+            tmp_path = wav_path.with_suffix(".tmp")
+            urllib.request.urlretrieve(audio_url, tmp_path)
+            tmp_path.replace(wav_path)
+            return wav_path
+        except Exception as exc:
+            print(f"[TTS] 合成失败 ({text}): {exc}", flush=True)
+            return None
+
+    def speak(self, text: str) -> None:
+        print(f"[语音播报] {text}", flush=True)
+        if not self.enabled:
+            return
+        wav_path = self._synthesize_to_file(text)
+        if wav_path is None:
+            return
+        subprocess.run(["paplay", str(wav_path)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class TourGestureController(Node):
+    """T800 Pro 上肢 + 灵巧手同步动作规划器封装"""
+
+    def __init__(self, speaker: VoiceSpeaker):
+        super().__init__("tour_guide_gesture_controller")
+        self.speaker = speaker
+
+        req_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        state_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+
+        self._plan_pub = self.create_publisher(
+            JointMotionPlanRequest, "/motion/joint_motion_plan/request", req_qos
+        )
+        self._mode_pub = self.create_publisher(
+            MotionStateRequest, "/motion/set_motion_state", req_qos
+        )
+        self._plan_state: Optional[JointMotionPlanState] = None
+        self._motion_state: Optional[MotionState] = None
+
+        self.create_subscription(
+            JointMotionPlanState,
+            "/motion/joint_motion_plan/state",
+            self._on_plan_state,
+            state_qos,
+        )
+        self.create_subscription(
+            MotionState,
+            "/motion/motion_state",
+            self._on_motion_state,
+            state_qos,
+        )
+
+    def _on_plan_state(self, msg: JointMotionPlanState):
+        self._plan_state = msg
+
+    def _on_motion_state(self, msg: MotionState):
+        self._motion_state = msg
+
+    def switch_mode(self, target_mode: str, timeout_sec: float = 5.0) -> None:
+        if self._motion_state is not None and self._motion_state.current_motion_task == target_mode:
+            return
+        print(f"[运控] 正在切换到 {target_mode}...", flush=True)
+        req = MotionStateRequest()
+        req.target_motion_name = target_mode
+        self._mode_pub.publish(req)
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            if self._motion_state is not None and self._motion_state.current_motion_task == target_mode:
+                print(f"[运控] 已切换到 {target_mode}", flush=True)
+                return
+        raise RuntimeError(f"切换模式 {target_mode} 超时")
+
+    def wait_ready(self, timeout_sec: float = 8.0) -> None:
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            if (
+                self._motion_state is not None
+                and self._plan_state is not None
+                and self._plan_pub.get_subscription_count() > 0
+            ):
+                break
+        if self._motion_state is None or self._plan_state is None:
+            raise RuntimeError("未收到 /motion/motion_state 或 /motion/joint_motion_plan/state")
+
+        if self._motion_state.current_motion_task != "lower_body_balance":
+            avail = list(self._motion_state.available_transition_motions)
+            if "lower_body_balance" not in avail:
+                raise RuntimeError(
+                    f"当前模式为 {self._motion_state.current_motion_task}，无法直接切换到 lower_body_balance (可用: {avail})"
+                )
+            self.switch_mode("lower_body_balance")
+
+        idle_deadline = time.monotonic() + 5.0
+        while rclpy.ok() and time.monotonic() < idle_deadline:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            if self._plan_state.status == JointMotionPlanState.IDLE:
+                return
+        raise RuntimeError(f"上肢规划器未就绪，当前 status={self._plan_state.status}")
+
+    def execute_segment(
+        self,
+        joint_indices: List[int],
+        target_positions: List[float],
+        duration: float,
+        stiffness: List[float],
+        damping: List[float],
+        use_gravity_compensation: bool = True,
+    ) -> None:
+        """下发单段关节轨迹并同步等待执行完成"""
+        t0 = time.monotonic()
+        while rclpy.ok() and (self._plan_state is None or self._plan_state.status != JointMotionPlanState.IDLE):
+            rclpy.spin_once(self, timeout_sec=0.02)
+            if time.monotonic() - t0 > 5.0:
+                raise RuntimeError("等待规划器 IDLE 超时")
+
+        next_id = int(self._plan_state.request_id) + 1
+        msg = JointMotionPlanRequest()
+        msg.request_id = next_id
+        msg.request_type = JointMotionPlanRequest.REQUEST_PLAN_EXECUTE
+        msg.use_gravity_compensation = bool(use_gravity_compensation)
+        msg.joint_indices = [int(i) for i in joint_indices]
+        msg.target_positions = [float(x) for x in target_positions]
+        msg.target_velocities = []
+        msg.execution_time = float(duration)
+        msg.stiffness = [float(x) for x in stiffness]
+        msg.damping = [float(x) for x in damping]
+        self._plan_pub.publish(msg)
+
+        seen_exec = False
+        deadline = time.monotonic() + max(duration * 2.5 + 3.0, 5.0)
+        while rclpy.ok() and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.02)
+            st = self._plan_state.status
+            if st == JointMotionPlanState.EXECUTING:
+                seen_exec = True
+            elif seen_exec and st == JointMotionPlanState.IDLE:
+                return
+        if not seen_exec:
+            raise RuntimeError(f"规划器未进入 EXECUTING (request_id={next_id})")
+
+    def move_upper(self, pose: List[float], duration: float = 1.6) -> None:
+        self.execute_segment(
+            UPPER_INDICES,
+            pose,
+            duration=duration,
+            stiffness=DEFAULT_UPPER_STIFFNESS,
+            damping=DEFAULT_UPPER_DAMPING,
+            use_gravity_compensation=True,
+        )
+
+    def move_hands(
+        self,
+        left_hand: List[float],
+        right_hand: List[float],
+        duration: float = 1.0,
+    ) -> None:
+        self.execute_segment(
+            HAND_INDICES,
+            list(left_hand) + list(right_hand),
+            duration=duration,
+            stiffness=HAND_STIFFNESS,
+            damping=HAND_DAMPING,
+            use_gravity_compensation=False,
+        )
+
+    def move_pose(
+        self,
+        upper: List[float],
+        left_hand: List[float] = LEFT_HAND_OPEN,
+        right_hand: List[float] = RIGHT_HAND_OPEN,
+        duration: float = 1.6,
+    ) -> None:
+        """同步移动上肢 13 关节 + 双灵巧手 14 关节（共 27 关节）"""
+        self.execute_segment(
+            ALL_TOUR_INDICES,
+            list(upper) + list(left_hand) + list(right_hand),
+            duration=duration,
+            stiffness=ALL_STIFFNESS,
+            damping=ALL_DAMPING,
+            use_gravity_compensation=True,
+        )
+
+    def hold(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while rclpy.ok() and time.monotonic() < end:
+            rclpy.spin_once(self, timeout_sec=0.05)
+
+
+# =====================================================================
+# 基础手部 / 复位函数
+# =====================================================================
+
+def action_open_hands(ctrl: TourGestureController, duration: float = 1.2) -> None:
+    """张开双手灵巧手"""
+    ctrl.move_hands(LEFT_HAND_OPEN, RIGHT_HAND_OPEN, duration=duration)
+
+
+def action_relax_hands(ctrl: TourGestureController, duration: float = 1.2) -> None:
+    """双手自然微曲放松"""
+    ctrl.move_hands(LEFT_HAND_RELAXED, RIGHT_HAND_RELAXED, duration=duration)
+
+
+def action_neutral(ctrl: TourGestureController, duration: float = 1.6) -> None:
+    """回到自然站立中立姿（双手自然微曲）"""
+    ctrl.move_pose(POSE_NEUTRAL, LEFT_HAND_RELAXED, RIGHT_HAND_RELAXED, duration=duration)
+
+
+# =====================================================================
+# 导览动作函数库（共 22 个独立函数，全部含手指配合动作）
+# =====================================================================
+
+def action_welcome_wave(ctrl: TourGestureController) -> None:
+    """1. 迎宾挥手动作：举起左手全张手掌挥手 3 次 + 微笑抬头致意"""
+    raise_pose = [
+        0.0,
+        -1.25, 1.12, 0.08, -1.08, -0.09,
+        0.028, -0.15, 0.02, -0.10, 0.0,
+        -0.05, 0.0,
+    ]
+    wave_in = [
+        0.0,
+        -1.08, 1.10, 0.16, -1.78, -0.08,
+        0.028, -0.15, 0.02, -0.10, 0.0,
+        -0.05, 0.06,
+    ]
+    wave_out = [
+        0.0,
+        -1.25, 1.12, 0.08, -1.08, -0.09,
+        0.028, -0.15, 0.02, -0.10, 0.0,
+        -0.05, -0.06,
+    ]
+    ctrl.move_pose(raise_pose, LEFT_HAND_OPEN, RIGHT_HAND_RELAXED, duration=2.0)
+    for _ in range(3):
+        ctrl.move_pose(wave_in, LEFT_HAND_OPEN, RIGHT_HAND_RELAXED, duration=0.55)
+        ctrl.move_pose(wave_out, LEFT_HAND_OPEN, RIGHT_HAND_RELAXED, duration=0.55)
+    action_neutral(ctrl, duration=1.8)
+
+
+def action_explain(ctrl: TourGestureController) -> None:
+    """2. 讲解动作：双手胸前展开托举 + 讲解捏合/舒展手势交替强调与环视"""
+    explain_base = [
+        0.0,
+        -0.45, 0.25, 0.18, -1.05, -0.35,
+        -0.45, -0.25, -0.18, -1.05, 0.35,
+        0.0, 0.0,
+    ]
+    explain_left = [
+        0.06,
+        -0.60, 0.38, 0.10, -0.85, -0.45,
+        -0.40, -0.22, -0.18, -1.12, 0.30,
+        -0.03, 0.18,
+    ]
+    explain_right = [
+        -0.06,
+        -0.40, 0.22, 0.18, -1.12, -0.30,
+        -0.60, -0.38, -0.10, -0.85, 0.45,
+        -0.03, -0.18,
+    ]
+    ctrl.move_pose(explain_base, LEFT_HAND_EXPLAIN, RIGHT_HAND_EXPLAIN, duration=1.6)
+    ctrl.move_pose(explain_left, LEFT_HAND_OPEN, RIGHT_HAND_EXPLAIN, duration=1.1)
+    ctrl.hold(0.4)
+    ctrl.move_pose(explain_right, LEFT_HAND_EXPLAIN, RIGHT_HAND_OPEN, duration=1.3)
+    ctrl.hold(0.4)
+    ctrl.move_pose(explain_base, LEFT_HAND_EXPLAIN, RIGHT_HAND_EXPLAIN, duration=1.0)
+    action_neutral(ctrl, duration=1.6)
+
+
+def action_present_left(ctrl: TourGestureController) -> None:
+    """3. 左侧指引动作：腰头微左转 + 左臂斜前左侧摊掌全张指引"""
+    pose_left = [
+        0.14,
+        -0.55, 0.65, -0.15, -0.45, -0.50,
+        0.028, -0.084, 0.001, -0.066, 0.0,
+        0.0, 0.28,
+    ]
+    ctrl.move_pose(pose_left, LEFT_HAND_OPEN, RIGHT_HAND_RELAXED, duration=1.8)
+    ctrl.hold(1.2)
+    action_neutral(ctrl, duration=1.8)
+
+
+def action_present_right(ctrl: TourGestureController) -> None:
+    """4. 右侧指引动作：腰头微右转 + 右臂斜前右侧摊掌全张指引"""
+    pose_right = [
+        -0.14,
+        0.024, 0.081, -0.001, -0.069, 0.0,
+        -0.55, -0.65, 0.15, -0.45, 0.50,
+        0.0, -0.28,
+    ]
+    ctrl.move_pose(pose_right, LEFT_HAND_RELAXED, RIGHT_HAND_OPEN, duration=1.8)
+    ctrl.hold(1.2)
+    action_neutral(ctrl, duration=1.8)
+
+
+def action_welcome_open_arms(ctrl: TourGestureController) -> None:
+    """5. 双手欢迎动作：双臂同步斜前方敞开 + 双手全张欢迎参观"""
+    pose_open = [
+        0.0,
+        -0.52, 0.55, -0.10, -0.55, -0.45,
+        -0.52, -0.55, 0.10, -0.55, 0.45,
+        -0.04, 0.0,
+    ]
+    ctrl.move_pose(pose_open, LEFT_HAND_OPEN, RIGHT_HAND_OPEN, duration=1.8)
+    ctrl.hold(1.2)
+    action_neutral(ctrl, duration=1.8)
+
+
+def action_handshake(ctrl: TourGestureController) -> None:
+    """6. 礼仪握手动作：伸出张开的右手 → 柔和轻握 → 松开收回"""
+    pose_shake = [
+        0.0,
+        0.024, 0.081, -0.001, -0.069, 0.000,
+        -0.47, 0.255, 0.161, -0.731, 0.028,
+        0.0, 0.0,
+    ]
+    ctrl.move_pose(pose_shake, LEFT_HAND_RELAXED, RIGHT_HAND_OPEN, duration=1.8)
+    ctrl.move_hands(LEFT_HAND_RELAXED, RIGHT_HAND_SHAKE_GRIP, duration=0.7)
+    ctrl.hold(0.8)
+    ctrl.move_hands(LEFT_HAND_RELAXED, RIGHT_HAND_OPEN, duration=0.6)
+    action_neutral(ctrl, duration=1.8)
+
+
+def action_point_left(ctrl: TourGestureController) -> None:
+    """7. 左手重点指向动作：左臂指向左侧展品 + 左手食指指向手势"""
+    pose_pt_left = [
+        0.16,
+        -0.75, 0.55, -0.10, -0.25, -0.15,
+        0.028, -0.084, 0.001, -0.066, 0.0,
+        -0.04, 0.30,
+    ]
+    ctrl.move_pose(pose_pt_left, LEFT_HAND_POINT, RIGHT_HAND_RELAXED, duration=1.8)
+    ctrl.hold(1.2)
+    action_neutral(ctrl, duration=1.8)
+
+
+def action_point_right(ctrl: TourGestureController) -> None:
+    """8. 右手重点指向动作：右臂指向右侧展品 + 右手食指指向手势"""
+    pose_pt_right = [
+        -0.16,
+        0.024, 0.081, -0.001, -0.069, 0.0,
+        -0.75, -0.55, 0.10, -0.25, 0.15,
+        -0.04, -0.30,
+    ]
+    ctrl.move_pose(pose_pt_right, LEFT_HAND_RELAXED, RIGHT_HAND_POINT, duration=1.8)
+    ctrl.hold(1.2)
+    action_neutral(ctrl, duration=1.8)
+
+
+def action_point_up(ctrl: TourGestureController) -> None:
+    """9. 上方大屏指引动作：抬头 + 右臂斜上方指向 + 食指指向手势"""
+    pose_up = [
+        -0.08,
+        0.024, 0.081, -0.001, -0.069, 0.0,
+        -1.35, -0.30, 0.05, -0.30, 0.10,
+        -0.22, -0.12,
+    ]
+    ctrl.move_pose(pose_up, LEFT_HAND_RELAXED, RIGHT_HAND_POINT, duration=2.0)
+    ctrl.hold(1.3)
+    action_neutral(ctrl, duration=2.0)
+
+
+def action_thumbs_up(ctrl: TourGestureController) -> None:
+    """10. 右手点赞动作：右臂胸前抬起竖大拇指 + 轻微点头肯定"""
+    pose_thumb = [
+        0.0,
+        0.024, 0.081, -0.001, -0.069, 0.0,
+        -0.55, -0.12, -0.15, -1.25, 0.20,
+        -0.04, 0.0,
+    ]
+    pose_nod = list(pose_thumb)
+    pose_nod[11] = 0.12  # 轻轻点头
+    ctrl.move_pose(pose_thumb, LEFT_HAND_RELAXED, RIGHT_HAND_THUMBS_UP, duration=1.6)
+    ctrl.move_pose(pose_nod, LEFT_HAND_RELAXED, RIGHT_HAND_THUMBS_UP, duration=0.5)
+    ctrl.move_pose(pose_thumb, LEFT_HAND_RELAXED, RIGHT_HAND_THUMBS_UP, duration=0.5)
+    ctrl.hold(0.6)
+    action_neutral(ctrl, duration=1.6)
+
+
+def action_double_thumbs_up(ctrl: TourGestureController) -> None:
+    """11. 双手点赞动作：双臂胸前抬起 + 双手竖大拇指点赞"""
+    pose_both = [
+        0.0,
+        -0.55, 0.15, 0.15, -1.25, -0.20,
+        -0.55, -0.15, -0.15, -1.25, 0.20,
+        -0.05, 0.0,
+    ]
+    ctrl.move_pose(pose_both, LEFT_HAND_THUMBS_UP, RIGHT_HAND_THUMBS_UP, duration=1.7)
+    ctrl.hold(1.2)
+    action_neutral(ctrl, duration=1.7)
+
+
+def action_count_points(ctrl: TourGestureController) -> None:
+    """12. 分点计数讲解动作：右手依次做“第一点 → 第二点 → 全面展开”手势"""
+    pose_c1 = [
+        0.0,
+        -0.30, 0.18, 0.12, -0.85, -0.20,
+        -0.55, -0.18, -0.10, -1.15, 0.15,
+        0.0, 0.10,
+    ]
+    pose_c2 = [
+        0.0,
+        -0.30, 0.18, 0.12, -0.85, -0.20,
+        -0.62, -0.28, -0.08, -1.05, 0.25,
+        0.0, -0.10,
+    ]
+    pose_c3 = [
+        0.0,
+        -0.45, 0.35, 0.05, -0.85, -0.35,
+        -0.50, -0.35, -0.05, -0.85, 0.35,
+        -0.03, 0.0,
+    ]
+    ctrl.move_pose(pose_c1, LEFT_HAND_RELAXED, RIGHT_HAND_POINT, duration=1.4)
+    ctrl.hold(0.7)
+    ctrl.move_pose(pose_c2, LEFT_HAND_RELAXED, RIGHT_HAND_VICTORY, duration=1.0)
+    ctrl.hold(0.7)
+    ctrl.move_pose(pose_c3, LEFT_HAND_OPEN, RIGHT_HAND_OPEN, duration=1.1)
+    ctrl.hold(0.7)
+    action_neutral(ctrl, duration=1.6)
+
+
+def action_bow_greet(ctrl: TourGestureController) -> None:
+    """13. 礼仪致意动作：双手腹前自然微合 + 头部温和前倾致意"""
+    pose_ready = [
+        0.0,
+        -0.25, 0.05, 0.35, -0.75, -0.20,
+        -0.25, -0.05, -0.35, -0.75, 0.20,
+        0.0, 0.0,
+    ]
+    pose_bow = list(pose_ready)
+    pose_bow[11] = 0.26  # 温和低头致意
+    ctrl.move_pose(pose_ready, LEFT_HAND_RELAXED, RIGHT_HAND_RELAXED, duration=1.5)
+    ctrl.move_pose(pose_bow, LEFT_HAND_RELAXED, RIGHT_HAND_RELAXED, duration=1.0)
+    ctrl.hold(0.9)
+    ctrl.move_pose(pose_ready, LEFT_HAND_RELAXED, RIGHT_HAND_RELAXED, duration=1.0)
+    action_neutral(ctrl, duration=1.5)
+
+
+def action_hand_on_chest(ctrl: TourGestureController) -> None:
+    """14. 抚胸致谢动作：右手张掌轻放左胸前 + 微微点头表达感谢"""
+    pose_chest = [
+        0.0,
+        0.024, 0.081, -0.001, -0.069, 0.0,
+        -0.48, 0.28, -0.45, -1.45, 0.30,
+        0.10, 0.0,
+    ]
+    ctrl.move_pose(pose_chest, LEFT_HAND_RELAXED, RIGHT_HAND_OPEN, duration=1.8)
+    ctrl.hold(1.3)
+    action_neutral(ctrl, duration=1.8)
+
+
+def action_please_follow(ctrl: TourGestureController) -> None:
+    """15. 请跟我来动作：右手向前展臂示意路径，再向怀侧轻招手邀请跟随"""
+    pose_forward = [
+        -0.12,
+        0.024, 0.081, -0.001, -0.069, 0.0,
+        -0.75, -0.25, 0.05, -0.35, 0.45,
+        0.0, -0.18,
+    ]
+    pose_beckon_in = [
+        -0.06,
+        0.024, 0.081, -0.001, -0.069, 0.0,
+        -0.55, -0.20, 0.05, -1.15, 0.45,
+        0.0, 0.0,
+    ]
+    ctrl.move_pose(pose_forward, LEFT_HAND_RELAXED, RIGHT_HAND_OPEN, duration=1.6)
+    for _ in range(2):
+        ctrl.move_pose(pose_beckon_in, LEFT_HAND_RELAXED, RIGHT_HAND_EXPLAIN, duration=0.7)
+        ctrl.move_pose(pose_forward, LEFT_HAND_RELAXED, RIGHT_HAND_OPEN, duration=0.7)
+    action_neutral(ctrl, duration=1.6)
+
+
+def action_please_wait(ctrl: TourGestureController) -> None:
+    """16. 请稍等示意动作：右手胸前立掌全张微前推，柔和示意请稍候"""
+    pose_wait = [
+        0.0,
+        0.024, 0.081, -0.001, -0.069, 0.0,
+        -0.68, -0.10, 0.05, -1.05, -0.10,
+        0.0, 0.0,
+    ]
+    ctrl.move_pose(pose_wait, LEFT_HAND_RELAXED, RIGHT_HAND_OPEN, duration=1.5)
+    ctrl.hold(1.3)
+    action_neutral(ctrl, duration=1.6)
+
+
+def action_listen_attentive(ctrl: TourGestureController) -> None:
+    """17. 专注倾听动作：头部微微侧倾并轻点头，双手腹前自然微合"""
+    pose_listen_1 = [
+        0.04,
+        -0.28, 0.12, 0.25, -0.82, -0.15,
+        -0.28, -0.12, -0.25, -0.82, 0.15,
+        0.08, 0.14,
+    ]
+    pose_listen_2 = [
+        -0.04,
+        -0.28, 0.12, 0.25, -0.82, -0.15,
+        -0.28, -0.12, -0.25, -0.82, 0.15,
+        0.14, -0.10,
+    ]
+    ctrl.move_pose(pose_listen_1, LEFT_HAND_RELAXED, RIGHT_HAND_RELAXED, duration=1.4)
+    ctrl.hold(0.6)
+    ctrl.move_pose(pose_listen_2, LEFT_HAND_RELAXED, RIGHT_HAND_RELAXED, duration=1.0)
+    ctrl.hold(0.6)
+    action_neutral(ctrl, duration=1.5)
+
+
+def action_thinking(ctrl: TourGestureController) -> None:
+    """18. 思考动作：右手轻举近下巴侧方 + 捏合手势 + 微微抬头思索"""
+    pose_think = [
+        0.0,
+        -0.25, 0.10, 0.20, -0.75, -0.10,
+        -0.85, 0.18, -0.35, -1.65, 0.25,
+        -0.12, -0.16,
+    ]
+    ctrl.move_pose(pose_think, LEFT_HAND_RELAXED, RIGHT_HAND_EXPLAIN, duration=1.8)
+    ctrl.hold(1.5)
+    action_neutral(ctrl, duration=1.8)
+
+
+def action_applause(ctrl: TourGestureController) -> None:
+    """19. 鼓掌欢迎动作：双手全张在胸前轻快合掌-微开 3 次"""
+    clap_open = [
+        0.0,
+        -0.55, 0.12, 0.35, -1.15, 0.35,
+        -0.55, -0.12, -0.35, -1.15, -0.35,
+        -0.04, 0.0,
+    ]
+    clap_close = [
+        0.0,
+        -0.55, -0.04, 0.45, -1.25, 0.40,
+        -0.55, 0.04, -0.45, -1.25, -0.40,
+        -0.04, 0.0,
+    ]
+    ctrl.move_pose(clap_open, LEFT_HAND_OPEN, RIGHT_HAND_OPEN, duration=1.5)
+    for _ in range(3):
+        ctrl.move_pose(clap_close, LEFT_HAND_OPEN, RIGHT_HAND_OPEN, duration=0.45)
+        ctrl.move_pose(clap_open, LEFT_HAND_OPEN, RIGHT_HAND_OPEN, duration=0.45)
+    action_neutral(ctrl, duration=1.6)
+
+
+def action_victory_photo(ctrl: TourGestureController) -> None:
+    """20. 比耶合影动作：右手举至肩侧比耶剪刀手 + 头部俏皮微偏"""
+    pose_v = [
+        0.0,
+        -0.20, 0.18, 0.05, -0.45, 0.0,
+        -1.05, -0.55, -0.10, -1.45, 0.10,
+        -0.06, 0.14,
+    ]
+    ctrl.move_pose(pose_v, LEFT_HAND_RELAXED, RIGHT_HAND_VICTORY, duration=1.8)
+    ctrl.hold(1.8)
+    action_neutral(ctrl, duration=1.8)
+
+
+def action_farewell_wave(ctrl: TourGestureController) -> None:
+    """21. 双手挥手告别动作：双臂高举全张手掌同步挥手 3 次送客"""
+    both_out = [
+        0.0,
+        -1.20, 1.05, 0.08, -1.08, -0.08,
+        -1.20, -1.05, -0.08, -1.08, 0.08,
+        -0.05, 0.0,
+    ]
+    both_in = [
+        0.0,
+        -1.05, 1.02, 0.15, -1.70, -0.08,
+        -1.05, -1.02, -0.15, -1.70, 0.08,
+        -0.05, 0.0,
+    ]
+    ctrl.move_pose(both_out, LEFT_HAND_OPEN, RIGHT_HAND_OPEN, duration=2.0)
+    for _ in range(3):
+        ctrl.move_pose(both_in, LEFT_HAND_OPEN, RIGHT_HAND_OPEN, duration=0.55)
+        ctrl.move_pose(both_out, LEFT_HAND_OPEN, RIGHT_HAND_OPEN, duration=0.55)
+    action_neutral(ctrl, duration=2.0)
+
+
+def action_cheer_fist(ctrl: TourGestureController) -> None:
+    """22. 握拳加油动作：双臂胸前有力收拢 + 双手轻握拳加油鼓劲"""
+    pose_cheer = [
+        0.0,
+        -0.65, 0.25, 0.10, -1.45, 0.0,
+        -0.65, -0.25, -0.10, -1.45, 0.0,
+        -0.08, 0.0,
+    ]
+    pose_pump = [
+        0.0,
+        -0.50, 0.25, 0.10, -1.60, 0.0,
+        -0.50, -0.25, -0.10, -1.60, 0.0,
+        -0.05, 0.0,
+    ]
+    ctrl.move_pose(pose_cheer, LEFT_HAND_LOOSE_FIST, RIGHT_HAND_LOOSE_FIST, duration=1.5)
+    for _ in range(2):
+        ctrl.move_pose(pose_pump, LEFT_HAND_LOOSE_FIST, RIGHT_HAND_LOOSE_FIST, duration=0.5)
+        ctrl.move_pose(pose_cheer, LEFT_HAND_LOOSE_FIST, RIGHT_HAND_LOOSE_FIST, duration=0.5)
+    action_neutral(ctrl, duration=1.6)
+
+
+# =====================================================================
+# 动作注册表：(英文标识, 中文播报名称, 函数)
+# =====================================================================
+TOUR_ACTIONS: List[Tuple[str, str, Callable[[TourGestureController], None]]] = [
+    ("wave", "迎宾挥手动作", action_welcome_wave),
+    ("explain", "讲解动作", action_explain),
+    ("present_left", "左侧指引动作", action_present_left),
+    ("present_right", "右侧指引动作", action_present_right),
+    ("welcome_open", "双手欢迎动作", action_welcome_open_arms),
+    ("handshake", "礼仪握手动作", action_handshake),
+    ("point_left", "左手重点指向动作", action_point_left),
+    ("point_right", "右手重点指向动作", action_point_right),
+    ("point_up", "上方大屏指引动作", action_point_up),
+    ("thumbs_up", "右手点赞动作", action_thumbs_up),
+    ("double_thumbs_up", "双手点赞动作", action_double_thumbs_up),
+    ("count_points", "分点计数讲解动作", action_count_points),
+    ("bow_greet", "礼仪致意动作", action_bow_greet),
+    ("hand_on_chest", "抚胸致谢动作", action_hand_on_chest),
+    ("please_follow", "请跟我来动作", action_please_follow),
+    ("please_wait", "请稍等示意动作", action_please_wait),
+    ("listen", "专注倾听动作", action_listen_attentive),
+    ("thinking", "思考动作", action_thinking),
+    ("applause", "鼓掌欢迎动作", action_applause),
+    ("victory", "比耶合影动作", action_victory_photo),
+    ("farewell_wave", "双手挥手告别动作", action_farewell_wave),
+    ("cheer_fist", "握拳加油动作", action_cheer_fist),
+]
+
+
+def run_tour_loop(
+    ctrl: TourGestureController,
+    actions: List[Tuple[str, str, Callable[[TourGestureController], None]]],
+    loops: int = 0,
+    pause_sec: float = 0.8,
+    announce: bool = True,
+    speech_text: str = "",
+) -> None:
+    """循环执行导览动作；支持自定义台词播报或在每个动作前播报“下一个是XX动作”"""
+    action_neutral(ctrl, duration=1.4)
+    round_idx = 0
+    while rclpy.ok():
+        round_idx += 1
+        print(f"\n========== 第 {round_idx} 轮导览动作展示 ==========", flush=True)
+        for key, cn_name, fn in actions:
+            if not rclpy.ok():
+                return
+            if speech_text:
+                ctrl.speaker.speak(speech_text)
+            elif announce:
+                ctrl.speaker.speak(f"下一个是{cn_name}")
+            print(f"[执行动作] {key} ({cn_name})", flush=True)
+            fn(ctrl)
+            ctrl.hold(pause_sec)
+        if loops > 0 and round_idx >= loops:
+            break
+
+
+def main():
+    parser = argparse.ArgumentParser(description="T800 Pro 导览讲解动作库（22 动作 + 灵巧手 + 语音循环）")
+    parser.add_argument("--list", action="store_true", help="仅列出全部动作，不连接机器人")
+    parser.add_argument("--loops", type=int, default=0, help="循环轮数，0 表示无限循环（默认 0）")
+    parser.add_argument(
+        "--action",
+        type=str,
+        default="all",
+        choices=["all", "none"] + [a[0] for a in TOUR_ACTIONS],
+        help="执行全部循环、仅语音(none)或指定单个动作",
+    )
+    parser.add_argument("--speech", type=str, default="", help="自定义语音台词（设置后替代默认“下一个是XX动作”）")
+    parser.add_argument("--no-announce", action="store_true", help="不播报默认的“下一个是XX动作”")
+    parser.add_argument("--pause", type=float, default=0.8, help="动作间隔停顿秒数")
+    parser.add_argument("--no-voice", action="store_true", help="禁用语音播报")
+    parser.add_argument(
+        "--keep-balance",
+        action="store_true",
+        help="退出后保持在 lower_body_balance（默认退出时自动切回 rl_basic 恢复正常行走）",
+    )
+    args = parser.parse_args()
+
+    if args.list:
+        for i, (key, cn_name, fn) in enumerate(TOUR_ACTIONS, 1):
+            print(f"{i:2d}. {key:<18s} | {cn_name:<12s} | {fn.__name__}")
+        return
+
+    speaker = VoiceSpeaker(enabled=not args.no_voice)
+
+    # 仅语音播报模式（不连接 ROS2 运控，不移动机器人）
+    if args.action == "none":
+        if args.speech.strip():
+            speaker.speak(args.speech.strip())
+        return
+
+    selected = TOUR_ACTIONS if args.action == "all" else [a for a in TOUR_ACTIONS if a[0] == args.action]
+
+    rclpy.init()
+    ctrl = TourGestureController(speaker)
+    try:
+        ctrl.wait_ready()
+        run_tour_loop(
+            ctrl,
+            selected,
+            loops=args.loops,
+            pause_sec=args.pause,
+            announce=not args.no_announce,
+            speech_text=args.speech.strip(),
+        )
+    except KeyboardInterrupt:
+        print("\n[停止] 收到中断，正在平滑复位...", flush=True)
+    finally:
+        try:
+            action_neutral(ctrl, duration=1.5)
+        except Exception:
+            pass
+        if not args.keep_balance:
+            try:
+                ctrl.switch_mode("rl_basic")
+            except Exception as exc:
+                print(f"[运控] 自动切回 rl_basic 失败: {exc}", flush=True)
+        ctrl.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
