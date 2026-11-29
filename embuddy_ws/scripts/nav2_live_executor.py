@@ -101,13 +101,14 @@ class LiveNav2Stack:
                 'raytrace_max_range': 3.5,
             },
         }
+        # Static-wall protection in global_costmap (keep robot well away from hard walls)
         common = {
             'global_frame': 'embuddy_nav2/map',
             'robot_base_frame': 'embuddy_nav2/base_link',
             'use_sim_time': False,
             'update_frequency': 5.0,
             'publish_frequency': 2.0,
-            'robot_radius': radius,
+            'robot_radius': max(radius, 0.48),
             'resolution': 0.05,
             'track_unknown_space': True,
             'transform_tolerance': 0.5,
@@ -120,14 +121,21 @@ class LiveNav2Stack:
             'obstacle_layer': copy.deepcopy(obs_layer),
             'inflation_layer': {
                 'plugin': 'nav2_costmap_2d::InflationLayer',
-                'inflation_radius': radius + 0.14,
-                'cost_scaling_factor': 5.0,
+                'inflation_radius': 0.85,
+                'cost_scaling_factor': 2.5,
             },
         }
+        # Dynamic-person agility in local_costmap (near-range 2.8m, tighter margin for smooth passing)
         local = copy.deepcopy(common)
         local['rolling_window'] = True
         local['width'] = 6
         local['height'] = 6
+        local['robot_radius'] = 0.42
+        local['inflation_layer'] = {
+            'plugin': 'nav2_costmap_2d::InflationLayer',
+            'inflation_radius': 0.58,
+            'cost_scaling_factor': 4.5,
+        }
         local['plugins'] = ['obstacle_layer', 'inflation_layer']
         local.pop('static_layer', None)
         params = {
@@ -188,7 +196,7 @@ class LiveNav2Stack:
                         'cost_scaling_dist': 0.55,
                         'cost_scaling_gain': 0.80,
                         'use_collision_detection': True,
-                        'max_allowed_time_to_collision_up_to_carrot': 0.55,
+                        'max_allowed_time_to_collision_up_to_carrot': 0.70,
                     },
                 }
             },
