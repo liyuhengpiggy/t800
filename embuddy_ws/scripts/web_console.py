@@ -584,7 +584,7 @@ class App:
             if action=='navigation/start' and payload.get('attended') is not True:raise ValueError('请确认目标通道空地、手柄回中并有人待命')
             request=route_snapshot(directory,str(payload.get('name','')),payload.get('index'),
                 payload.get('arrival_mode','tour'),payload.get('from_index'),
-                controller=payload.get('controller','standard'))
+                controller=payload.get('controller','nav2'))
             return self.navigation.start(request,execute=action=='navigation/start')
         if action=='route/simulate':
             if self.running() and self.runtime['kind']=='mapping':raise ValueError('请先结束建图，再模拟已保存路线')
