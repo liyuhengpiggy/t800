@@ -393,10 +393,12 @@ def main():
     done_ev = threading.Event()
     command = {'at': 0.0, 'velocity': ZERO, 'ready': False, 'replanning': False}
     SOFT_GATE_REASONS = {
-        'stale_pose', 'stale_transform', 'stale_localization', 'stale_cloud',
         'source_pair_mismatch', 'fixed_joint_receipt_pair_mismatch', 'localization_invalid',
     }
     SOFT_FAULT_TOLERANCE_SEC = 3.0
+
+    def is_soft_gate_reason(reason_str):
+        return bool(reason_str) and (reason_str.startswith('stale_') or reason_str in SOFT_GATE_REASONS)
     feedback_pairs = PoseTransformPairs()
     report = {
         'execute': a.execute,
@@ -579,7 +581,7 @@ def main():
             if c['ready']:
                 reason = gate(s, now, True)
                 deadline_hit = (not c.get('replanning')) and (now - c['at'] > 0.35 or now - previous > 0.12)
-                if reason in SOFT_GATE_REASONS and not deadline_hit:
+                if is_soft_gate_reason(reason) and not deadline_hit:
                     # 瞬时感知抖动：立即发零速原地稳住，容忍 3.0s 内自动恢复，绝不因单帧卡顿终止导览
                     if soft_fault_since is None:
                         soft_fault_since = now
@@ -948,7 +950,7 @@ def main():
                     nc = dict(nav2_cmd)
                 reason = gate(s, now, True)
                 if reason:
-                    if reason in SOFT_GATE_REASONS:
+                    if is_soft_gate_reason(reason):
                         if soft_fault_since is None:
                             soft_fault_since = now
                         if now - soft_fault_since <= SOFT_FAULT_TOLERANCE_SEC:
