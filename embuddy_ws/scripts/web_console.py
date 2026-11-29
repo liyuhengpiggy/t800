@@ -606,7 +606,8 @@ class App:
             if not state['capture_ready']:raise ValueError((state.get('body') or {}).get('reason','等待定位有效、机体停稳和头腰固定'))
             name=str(payload.get('name','')).strip()[:100]
             replace=payload.get('replace');replace=int(replace) if replace is not None else None
-            return store.record(state['body'],name,True,replace,float(payload.get('position_tolerance',.20)),float(payload.get('yaw_tolerance_deg',10.)))
+            res=store.record(state['body'],name,True,replace,float(payload.get('position_tolerance',.20)),float(payload.get('yaw_tolerance_deg',10.)))
+            return self._attach_wall_clearance_hint(directory,state['body'],res)
         if action=='point/delete':store.delete(int(payload['id']));return {'deleted':int(payload['id'])}
         if action=='route/create':return store.create_route(str(payload.get('name','')))
         if action=='route/resume':return store.resume_route(str(payload.get('name','')))
@@ -618,8 +619,9 @@ class App:
             return store.finish_route(str(payload.get('name','')),ids)
         if action=='route/capture':
             if not state['capture_ready']:raise ValueError((state.get('body') or {}).get('reason','等待定位有效、机体停稳和头腰固定'))
-            return store.capture_route(str(payload.get('name','')),state['body'],str(payload.get('point_name','')).strip()[:100],
+            res=store.capture_route(str(payload.get('name','')),state['body'],str(payload.get('point_name','')).strip()[:100],
                 float(payload.get('position_tolerance',.20)),float(payload.get('yaw_tolerance_deg',10.)))
+            return self._attach_wall_clearance_hint(directory,state['body'],res)
         if action=='route/save':
             ids=payload.get('point_ids',[])
             if len(ids)>500:raise ValueError('单条路线点位数量过多')
@@ -634,6 +636,29 @@ class App:
             if not np.isfinite(values).all():raise ValueError('目标坐标无效')
             self.bridge.goal(*values,bundle['frame_id']);return {'preview_only':True}
         raise ValueError('未知操作')
+    def _attach_wall_clearance_hint(self,directory,body,result):
+        try:
+            from scipy.ndimage import distance_transform_edt
+            from t800_vel_adapter import load_nav2_tour_config
+            meta=yaml.safe_load((directory/'map.yaml').read_text())
+            img=np.array(Image.open(directory/'map.pgm'))
+            edt=distance_transform_edt(~(img<128))*float(meta['resolution'])
+            ox,oy=float(meta['origin'][0]),float(meta['origin'][1])
+            col=int(round((float(body['x'])-ox)/float(meta['resolution'])))
+            row=img.shape[0]-1-int(round((float(body['y'])-oy)/float(meta['resolution'])))
+            if 0<=row<img.shape[0] and 0<=col<img.shape[1]:
+                clearance=round(float(edt[row,col]),2)
+                result=dict(result)
+                result['wall_clearance_m']=clearance
+                warn_m=float(load_nav2_tour_config(self.root/'config/nav2_tour_params.yaml')['speech'].get('min_wall_clearance_warn_m',1.10))
+                if clearance<warn_m:
+                    warn=f'提示：当前点位距墙仅 {clearance:.2f}m，建议离墙 ≥ {warn_m:.1f}m 以防导航或展臂蹭墙'
+                    result['warning']=warn
+                    result['message']=warn
+        except Exception:
+            pass
+        return result
+
     def assert_reset_idle(self):
         current=self.state()
         if not current['odin']['reset_allowed']:raise ValueError(current['odin']['reset_reason'])

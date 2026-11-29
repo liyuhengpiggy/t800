@@ -668,6 +668,8 @@ def upload_audio(socket, source, stop, errors, profile=None):
                     samples = enhancer.process(np.frombuffer(pcm, dtype="<i2")) * 32767
                 if not samples.size:
                     continue
+                if Path("/tmp/embuddy_tour_speaking.lock").exists():
+                    continue
                 payload = samples.astype("<i2").tobytes()
                 if stop.is_set():
                     return

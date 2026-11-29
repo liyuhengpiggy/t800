@@ -32,6 +32,7 @@ from navigation_feedback import PoseTransformPairs
 from navigation_policy import load_policy
 from navigation_pose_guard import pose_step_fault
 from predictive_turn import PredictiveTurn
+from t800_vel_adapter import adapt_nav2_cmd, load_nav2_tour_config
 from embuddy_mapping.cloud_exclusion import FILTERED_TOPIC
 
 
@@ -39,43 +40,10 @@ def wrap_angle(angle):
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
-def adapt_nav2_cmd(vx, wz, dist_to_goal, measured_linear, coast_lead=0.65):
-    """Map Nav2 RPP SI velocity (vx, wz) into T800 Pro rl_basic input space.
-
-    - When walking forward (vx > 0.04): robot gait is active so small wz steers
-      smoothly without deadband jump; cmd_x maps to [0.45, 0.80] and cmd_z scales
-      smoothly within [-0.40, +0.40].
-    - When rotating in place (vx <= 0.04): rl_basic requires |wz| >= ~0.50 to
-      initiate stepping, so cmd_z maps to [0.52, 0.62] symmetrically.
-    - Applies early zero-command coasting to compensate for the 0.1 Hz LPF tail.
-    """
-    if not (math.isfinite(vx) and math.isfinite(wz)):
-        return ZERO
-    # Early coast brake when approaching the goal at speed
-    if dist_to_goal <= coast_lead and measured_linear > 0.12:
-        cmd_x = 0.0
-    elif vx > 0.04:
-        cmd_x = min(0.80, 0.45 + (min(vx, 0.55) / 0.55) * 0.35)
-    else:
-        cmd_x = 0.0
-
-    if abs(wz) > 0.03:
-        if cmd_x > 0.0:
-            # Smooth proportional steering while walking (no deadband jump)
-            mag = min(0.42, abs(wz) * 0.90)
-        else:
-            # In-place rotation needs >= 0.52 to break rl_basic stepping deadband
-            mag = min(0.62, 0.52 + (min(abs(wz), 0.45) / 0.45) * 0.10)
-        cmd_z = math.copysign(mag, wz)
-    else:
-        cmd_z = 0.0
-    return (float(cmd_x), 0.0, float(cmd_z))
-
-
 class LiveNav2Stack:
     """Manages private Nav2 map_server / planner_server / controller_server."""
 
-    def __init__(self, node, spin_once, map_yaml, work_dir, radius=0.36):
+    def __init__(self, node, spin_once, map_yaml, work_dir, radius=None, tour_cfg=None):
         self.node = node
         self.spin_once = spin_once
         self.work_dir = Path(work_dir)
@@ -86,6 +54,11 @@ class LiveNav2Stack:
         self.controller = None
         self.follow_handle = None
 
+        cfg = tour_cfg or load_nav2_tour_config()
+        g_cfg = cfg['global_costmap']
+        l_cfg = cfg['local_costmap']
+        c_cfg = cfg['controller']
+
         obs_layer = {
             'plugin': 'nav2_costmap_2d::ObstacleLayer',
             'enabled': True,
@@ -95,10 +68,10 @@ class LiveNav2Stack:
                 'data_type': 'PointCloud2',
                 'marking': True,
                 'clearing': True,
-                'min_obstacle_height': 0.40,
-                'max_obstacle_height': 2.0,
-                'obstacle_max_range': 2.8,
-                'raytrace_max_range': 3.5,
+                'min_obstacle_height': float(l_cfg['min_obstacle_height']),
+                'max_obstacle_height': float(l_cfg['max_obstacle_height']),
+                'obstacle_max_range': float(l_cfg['obstacle_max_range']),
+                'raytrace_max_range': float(l_cfg['raytrace_max_range']),
             },
         }
         # Static-wall protection in global_costmap (keep robot well away from hard walls)
@@ -108,7 +81,7 @@ class LiveNav2Stack:
             'use_sim_time': False,
             'update_frequency': 5.0,
             'publish_frequency': 2.0,
-            'robot_radius': max(radius, 0.48),
+            'robot_radius': float(g_cfg['robot_radius'] if radius is None else max(radius, g_cfg['robot_radius'])),
             'resolution': 0.05,
             'track_unknown_space': True,
             'transform_tolerance': 0.5,
@@ -121,20 +94,20 @@ class LiveNav2Stack:
             'obstacle_layer': copy.deepcopy(obs_layer),
             'inflation_layer': {
                 'plugin': 'nav2_costmap_2d::InflationLayer',
-                'inflation_radius': 0.85,
-                'cost_scaling_factor': 2.5,
+                'inflation_radius': float(g_cfg['inflation_radius']),
+                'cost_scaling_factor': float(g_cfg['cost_scaling_factor']),
             },
         }
         # Dynamic-person agility in local_costmap (near-range 2.8m, tighter margin for smooth passing)
         local = copy.deepcopy(common)
         local['rolling_window'] = True
-        local['width'] = 6
-        local['height'] = 6
-        local['robot_radius'] = 0.42
+        local['width'] = int(l_cfg['width'])
+        local['height'] = int(l_cfg['height'])
+        local['robot_radius'] = float(l_cfg['robot_radius'])
         local['inflation_layer'] = {
             'plugin': 'nav2_costmap_2d::InflationLayer',
-            'inflation_radius': 0.58,
-            'cost_scaling_factor': 4.5,
+            'inflation_radius': float(l_cfg['inflation_radius']),
+            'cost_scaling_factor': float(l_cfg['cost_scaling_factor']),
         }
         local['plugins'] = ['obstacle_layer', 'inflation_layer']
         local.pop('static_layer', None)
@@ -172,7 +145,7 @@ class LiveNav2Stack:
                     'progress_checker': {
                         'plugin': 'nav2_controller::SimpleProgressChecker',
                         'required_movement_radius': 0.15,
-                        'movement_time_allowance': 10.0,
+                        'movement_time_allowance': float(c_cfg['movement_time_allowance']),
                     },
                     'goal_checker': {
                         'plugin': 'nav2_controller::SimpleGoalChecker',
@@ -182,21 +155,21 @@ class LiveNav2Stack:
                     },
                     'FollowPath': {
                         'plugin': 'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController',
-                        'desired_linear_vel': 0.52,
-                        'lookahead_dist': 0.90,
-                        'min_lookahead_dist': 0.70,
-                        'max_lookahead_dist': 1.40,
-                        'lookahead_time': 1.5,
+                        'desired_linear_vel': float(c_cfg['desired_linear_vel']),
+                        'lookahead_dist': float(c_cfg['lookahead_dist']),
+                        'min_lookahead_dist': float(c_cfg['min_lookahead_dist']),
+                        'max_lookahead_dist': float(c_cfg['max_lookahead_dist']),
+                        'lookahead_time': float(c_cfg['lookahead_time']),
                         'use_velocity_scaled_lookahead_dist': True,
                         'use_rotate_to_heading': True,
-                        'rotate_to_heading_angular_vel': 0.44,
-                        'rotate_to_heading_min_angle': 1.00,
-                        'min_approach_linear_velocity': 0.20,
+                        'rotate_to_heading_angular_vel': float(c_cfg['rotate_to_heading_angular_vel']),
+                        'rotate_to_heading_min_angle': float(c_cfg['rotate_to_heading_min_angle']),
+                        'min_approach_linear_velocity': float(c_cfg['min_approach_linear_velocity']),
                         'use_cost_regulated_linear_velocity_scaling': True,
-                        'cost_scaling_dist': 0.55,
-                        'cost_scaling_gain': 0.80,
+                        'cost_scaling_dist': float(c_cfg['cost_scaling_dist']),
+                        'cost_scaling_gain': float(c_cfg['cost_scaling_gain']),
                         'use_collision_detection': True,
-                        'max_allowed_time_to_collision_up_to_carrot': 0.70,
+                        'max_allowed_time_to_collision_up_to_carrot': float(c_cfg['max_allowed_time_to_collision_up_to_carrot']),
                     },
                 }
             },
@@ -628,8 +601,11 @@ def main():
             except Exception:
                 pass
 
+    tour_cfg = load_nav2_tour_config(root / 'config/nav2_tour_params.yaml')
+    speech_cfg = tour_cfg['speech']
+    adapter_cfg = tour_cfg['adapter']
     nav2_work = a.output.parent / ('nav2_work_' + a.output.stem)
-    nav2 = LiveNav2Stack(node, pump_nav2, a.map / 'map.yaml', nav2_work, radius=0.36)
+    nav2 = LiveNav2Stack(node, pump_nav2, a.map / 'map.yaml', nav2_work, tour_cfg=tour_cfg)
     writer_thread = threading.Thread(target=writer, daemon=True)
     writer_thread.start()
 
@@ -768,14 +744,23 @@ def main():
                 reference = {k: list(s_ref[k]['position']) for k in ('joints', 'feedback')}
             history.clear()
 
+        blocked_prompt_text = str(speech_cfg.get('blocked_prompt', '') or '').strip()
+        blocked_after_sec = float(speech_cfg.get('blocked_prompt_after_sec', 3.5))
+        blocked_cooldown_sec = float(speech_cfg.get('blocked_prompt_cooldown_sec', 8.0))
+        tts_voice = str(speech_cfg.get('voice', 'Ethan') or 'Ethan')
+        last_blocked_prompt_at = [0.0]
+        blocked_prompt_busy = [False]
+
         def prewarm_tts_async():
             try:
                 speeches = [str(p.get('speech_text', '') or '').strip() for p in waypoints]
                 speeches = [s for s in speeches if s]
+                if blocked_prompt_text:
+                    speeches.append(blocked_prompt_text)
                 if not speeches:
                     return
                 import tour_guide_gestures as tgg
-                spk = tgg.VoiceSpeaker(voice='Ethan', enabled=True)
+                spk = tgg.VoiceSpeaker(voice=tts_voice, enabled=True)
                 for txt in speeches:
                     if quit_ev.is_set():
                         break
@@ -783,12 +768,36 @@ def main():
             except Exception:
                 pass
 
+        def maybe_speak_blocked_prompt(blocked_since):
+            if not a.execute or not blocked_prompt_text or blocked_prompt_busy[0]:
+                return
+            now_b = time.monotonic()
+            if now_b - blocked_since < blocked_after_sec:
+                return
+            if now_b - last_blocked_prompt_at[0] < blocked_cooldown_sec:
+                return
+            last_blocked_prompt_at[0] = now_b
+            blocked_prompt_busy[0] = True
+
+            def _worker():
+                try:
+                    import tour_guide_gestures as tgg
+                    spk = tgg.VoiceSpeaker(voice=tts_voice, enabled=True)
+                    spk.speak(blocked_prompt_text)
+                except Exception:
+                    pass
+                finally:
+                    blocked_prompt_busy[0] = False
+
+            threading.Thread(target=_worker, daemon=True).start()
+
         if a.execute:
             threading.Thread(target=prewarm_tts_async, daemon=True).start()
 
         def plan_with_retry(goal_pose, deadline_t, st_idx, st_name):
             """规划路径；若面前暂时有行人挡路则自动等待并周期重规划绕行，不轻易中止导览"""
             last_try = 0.0
+            blocked_since = None
             while not quit_ev.is_set() and time.monotonic() < deadline_t:
                 pump_nav2()
                 now_t = time.monotonic()
@@ -802,6 +811,9 @@ def main():
                 try:
                     return nav2.plan(p_cur, goal_pose)
                 except Exception:
+                    if blocked_since is None:
+                        blocked_since = now_t
+                    maybe_speak_blocked_prompt(blocked_since)
                     write_progress(st_idx, 'WAITING_PERSON', f'站点「{st_name}」前方有行人，正在自动绕行或等待让路')
             return None
 
@@ -850,6 +862,7 @@ def main():
             phase = 'NAV2_FOLLOWING'
             rest_at = None
             last_replan_at = 0.0
+            blocked_since = None
             last_tick = time.monotonic()
             leg_outcome = 'RUNNING'
             leg_reason = ''
@@ -902,10 +915,14 @@ def main():
                         rest_at = None
                         cmd_vel = ZERO
                     elif now - nc['at'] <= 0.6:
-                        cmd_vel = adapt_nav2_cmd(nc['vx'], nc['wz'], dist, linear, coast_lead=0.65)
+                        blocked_since = None
+                        cmd_vel = adapt_nav2_cmd(nc['vx'], nc['wz'], dist, linear, adapter_cfg=adapter_cfg)
                     else:
                         # Person or dynamic obstacle paused RPP -> continuously replan around them instead of aborting
                         cmd_vel = ZERO
+                        if blocked_since is None:
+                            blocked_since = now
+                        maybe_speak_blocked_prompt(blocked_since)
                         if now - last_replan_at >= 0.8:
                             last_replan_at = now
                             try:

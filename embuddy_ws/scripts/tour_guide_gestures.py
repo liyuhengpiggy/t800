@@ -102,7 +102,14 @@ POSE_NEUTRAL = [
     0.000, 0.000,                        # head
 ]
 
-TTS_CACHE_DIR = Path("/tmp/tour_tts_cache")
+try:
+    from t800_vel_adapter import load_nav2_tour_config as _load_tour_cfg
+    _SPEECH_CFG = _load_tour_cfg().get("speech", {})
+except Exception:
+    _SPEECH_CFG = {}
+
+TTS_CACHE_DIR = Path(_SPEECH_CFG.get("cache_dir", "/home/ubuntu/embuddy_ws/data/tts_cache"))
+SPEAKING_LOCK_FILE = Path("/tmp/embuddy_tour_speaking.lock")
 
 
 class _SpeechFinished(Exception):
@@ -200,8 +207,18 @@ class VoiceSpeaker:
     def play_wav(self, wav_path: Optional[Path]) -> None:
         if wav_path is None or not wav_path.is_file():
             return
-        subprocess.run(["paplay", str(wav_path)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            SPEAKING_LOCK_FILE.write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pass
+        try:
+            subprocess.run(["paplay", str(wav_path)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            try:
+                SPEAKING_LOCK_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def speak(self, text: str) -> None:
         print(f"[语音播报] {text}", flush=True)
