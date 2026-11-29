@@ -28,8 +28,10 @@ def main():
         except ValueError:pass
         else:raise AssertionError('Ambiguous station range accepted')
         tour=route_snapshot(directory,'test',1,'tour')
-        assert tour['arrival_policy']['position_tolerance_m']==.4 and tour['points'][0]==request['points'][0]
+        assert tour['arrival_policy']['position_tolerance_m']==.8 and tour['points'][0]==request['points'][0]
         assert request['controller']=='standard'
+        nav2_req=route_snapshot(directory,'test',arrival_mode='tour',controller='nav2')
+        assert nav2_req['controller']=='nav2'
         experimental=route_snapshot(directory,'test',arrival_mode='tour',controller='goal_seeking')
         for snapshot,continuous in [(request,False),(experimental,True)]:
             run_directory=root/snapshot['controller'];run_directory.mkdir()

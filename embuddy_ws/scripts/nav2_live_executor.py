@@ -42,8 +42,12 @@ def wrap_angle(angle):
 def adapt_nav2_cmd(vx, wz, dist_to_goal, measured_linear, coast_lead=0.65):
     """Map Nav2 RPP SI velocity (vx, wz) into T800 Pro rl_basic input space.
 
-    Clears the factory ~0.2 deadband symmetrically for forward/left/right and
-    applies early zero-command coasting to compensate for the 0.1 Hz LPF tail.
+    - When walking forward (vx > 0.04): robot gait is active so small wz steers
+      smoothly without deadband jump; cmd_x maps to [0.45, 0.80] and cmd_z scales
+      smoothly within [-0.40, +0.40].
+    - When rotating in place (vx <= 0.04): rl_basic requires |wz| >= ~0.50 to
+      initiate stepping, so cmd_z maps to [0.52, 0.62] symmetrically.
+    - Applies early zero-command coasting to compensate for the 0.1 Hz LPF tail.
     """
     if not (math.isfinite(vx) and math.isfinite(wz)):
         return ZERO
@@ -51,12 +55,17 @@ def adapt_nav2_cmd(vx, wz, dist_to_goal, measured_linear, coast_lead=0.65):
     if dist_to_goal <= coast_lead and measured_linear > 0.12:
         cmd_x = 0.0
     elif vx > 0.04:
-        cmd_x = min(0.80, 0.32 + (min(vx, 0.55) / 0.55) * 0.48)
+        cmd_x = min(0.80, 0.45 + (min(vx, 0.55) / 0.55) * 0.35)
     else:
         cmd_x = 0.0
 
-    if abs(wz) > 0.04:
-        mag = min(0.50, 0.36 + (min(abs(wz), 0.45) / 0.45) * 0.14)
+    if abs(wz) > 0.03:
+        if cmd_x > 0.0:
+            # Smooth proportional steering while walking (no deadband jump)
+            mag = min(0.40, abs(wz) * 0.85)
+        else:
+            # In-place rotation needs >= 0.52 to break rl_basic stepping deadband
+            mag = min(0.62, 0.52 + (min(abs(wz), 0.45) / 0.45) * 0.10)
         cmd_z = math.copysign(mag, wz)
     else:
         cmd_z = 0.0
@@ -90,6 +99,7 @@ class LiveNav2Stack:
             'plugins': ['static_layer', 'inflation_layer'],
             'static_layer': {
                 'plugin': 'nav2_costmap_2d::StaticLayer',
+                'map_topic': '/embuddy/nav2_live/map',
                 'map_subscribe_transient_local': True,
             },
             'inflation_layer': {
@@ -102,7 +112,8 @@ class LiveNav2Stack:
         local['rolling_window'] = True
         local['width'] = 8
         local['height'] = 8
-        local['plugins'] = ['static_layer', 'obstacle_layer', 'inflation_layer']
+        local['plugins'] = ['obstacle_layer', 'inflation_layer']
+        local.pop('static_layer', None)
         local['obstacle_layer'] = {
             'plugin': 'nav2_costmap_2d::ObstacleLayer',
             'enabled': True,
@@ -112,8 +123,8 @@ class LiveNav2Stack:
                 'data_type': 'PointCloud2',
                 'marking': True,
                 'clearing': True,
-                'min_obstacle_height': 0.25,
-                'max_obstacle_height': 2.1,
+                'min_obstacle_height': 0.40,
+                'max_obstacle_height': 2.0,
                 'obstacle_max_range': 6.0,
                 'raytrace_max_range': 7.0,
             },
@@ -122,6 +133,7 @@ class LiveNav2Stack:
             'map_server': {
                 'ros__parameters': {
                     'yaml_filename': str(Path(map_yaml).resolve()),
+                    'topic_name': '/embuddy/nav2_live/map',
                     'frame_id': 'embuddy_nav2/map',
                     'use_sim_time': False,
                 }
@@ -155,21 +167,21 @@ class LiveNav2Stack:
                     },
                     'goal_checker': {
                         'plugin': 'nav2_controller::SimpleGoalChecker',
-                        'xy_goal_tolerance': 0.65,
+                        'xy_goal_tolerance': 0.25,
                         'yaw_goal_tolerance': math.radians(25.0),
                         'stateful': True,
                     },
                     'FollowPath': {
                         'plugin': 'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController',
                         'desired_linear_vel': 0.50,
-                        'lookahead_dist': 0.85,
-                        'min_lookahead_dist': 0.55,
-                        'max_lookahead_dist': 1.30,
+                        'lookahead_dist': 0.90,
+                        'min_lookahead_dist': 0.70,
+                        'max_lookahead_dist': 1.40,
                         'lookahead_time': 1.6,
                         'use_velocity_scaled_lookahead_dist': True,
                         'use_rotate_to_heading': True,
                         'rotate_to_heading_angular_vel': 0.42,
-                        'rotate_to_heading_min_angle': 0.45,
+                        'rotate_to_heading_min_angle': 0.65,
                         'min_approach_linear_velocity': 0.20,
                         'use_collision_detection': True,
                         'max_allowed_time_to_collision_up_to_carrot': 1.2,
@@ -256,6 +268,18 @@ class LiveNav2Stack:
         res = self._wait(handle.get_result_async(), 10.0)
         if res.status != 4 or not res.result.path.poses:
             raise RuntimeError('No Nav2 path to goal')
+        poses = res.result.path.poses
+        for idx, ps in enumerate(poses):
+            if idx + 1 < len(poses):
+                dx = poses[idx + 1].pose.position.x - ps.pose.position.x
+                dy = poses[idx + 1].pose.position.y - ps.pose.position.y
+                yaw = math.atan2(dy, dx) if (dx * dx + dy * dy) > 1e-8 else float(goal_pose[2])
+            else:
+                yaw = float(goal_pose[2])
+            ps.pose.orientation.x = 0.0
+            ps.pose.orientation.y = 0.0
+            ps.pose.orientation.z = math.sin(yaw / 2.0)
+            ps.pose.orientation.w = math.cos(yaw / 2.0)
         return res.result.path
 
     def start_follow(self, path):
@@ -291,7 +315,13 @@ class LiveNav2Stack:
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
-                    proc.wait(timeout=4)
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
         for log in self.logs:
@@ -489,9 +519,13 @@ def main():
         if len(map_points):
             n = np.asarray(bundle['floor_normal'])
             h = map_points @ n + bundle['floor_offset']
-            sel = map_points[np.isfinite(map_points).all(1) & (h >= max(0.25, policy.get('ignore_below_m', 0.25))) & (h < 2.1)]
+            d2 = (map_points[:, 0] - float(pose[0])) ** 2 + (map_points[:, 1] - float(pose[1])) ** 2
+            mask = np.isfinite(map_points).all(1) & (h >= 0.42) & (h < 2.0) & (d2 >= 0.55 ** 2)
+            sel = map_points[mask]
+            sel_h = h[mask]
             if len(sel) >= 5:
-                pts = sel[::max(1, len(sel) // 2500)].astype(np.float32)
+                step = max(1, len(sel) // 2500)
+                pts = np.column_stack([sel[::step, 0], sel[::step, 1], sel_h[::step]]).astype(np.float32)
                 pc = PointCloud2()
                 pc.header.stamp = stamp
                 pc.header.frame_id = 'embuddy_nav2/map'
@@ -548,8 +582,36 @@ def main():
                     break
                 time.sleep(0.01)
 
+    def current_body_pose(s):
+        m = s['pose']['message']
+        p0, q = m.pose.position, m.pose.orientation
+        mat = pose_matrix([p0.x, p0.y, p0.z], [q.x, q.y, q.z, q.w]) @ np.linalg.inv(base_to_imu(chain, s['pose']['paired_joint_position']))
+        pose = [float(mat[0, 3]), float(mat[1, 3]), float(Rotation.from_matrix(mat[:3, :3]).as_euler('xyz')[2])]
+        stamp = m.header.stamp.sec * 10**9 + m.header.stamp.nanosec
+        t = s['transform']['message'].transform
+        trans = pose_matrix([t.translation.x, t.translation.y, t.translation.z], [t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w])
+        return pose, stamp, trans, float(mat[2, 3])
+
+    last_tf_pub = [0.0]
+
+    def pump_nav2():
+        rclpy.spin_once(node, timeout_sec=0.02)
+        now = time.monotonic()
+        if now - last_tf_pub[0] < 0.05:
+            return
+        with mutex:
+            s = dict(data)
+        if 'pose' in s and 'transform' in s and 'paired_joint_position' in s['pose']:
+            try:
+                p_cur, _, tr_cur, _ = current_body_pose(s)
+                pts_cur = transform_points(xyz_view(s['cloud']['message']), tr_cur) if 'cloud' in s else np.empty((0, 3))
+                publish_nav2_state(p_cur, 0.0, 0.0, pts_cur)
+                last_tf_pub[0] = now
+            except Exception:
+                pass
+
     nav2_work = a.output.parent / ('nav2_work_' + a.output.stem)
-    nav2 = LiveNav2Stack(node, lambda: rclpy.spin_once(node, timeout_sec=0.02), a.map / 'map.yaml', nav2_work, radius=0.45)
+    nav2 = LiveNav2Stack(node, pump_nav2, a.map / 'map.yaml', nav2_work, radius=0.45)
     writer_thread = threading.Thread(target=writer, daemon=True)
     writer_thread.start()
 
@@ -577,16 +639,6 @@ def main():
                 break
 
         # Compute initial body pose and start Nav2
-        def current_body_pose(s):
-            m = s['pose']['message']
-            p0, q = m.pose.position, m.pose.orientation
-            mat = pose_matrix([p0.x, p0.y, p0.z], [q.x, q.y, q.z, q.w]) @ np.linalg.inv(base_to_imu(chain, s['pose']['paired_joint_position']))
-            pose = [float(mat[0, 3]), float(mat[1, 3]), float(Rotation.from_matrix(mat[:3, :3]).as_euler('xyz')[2])]
-            stamp = m.header.stamp.sec * 10**9 + m.header.stamp.nanosec
-            t = s['transform']['message'].transform
-            trans = pose_matrix([t.translation.x, t.translation.y, t.translation.z], [t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w])
-            return pose, stamp, trans, float(mat[2, 3])
-
         with mutex:
             s = dict(data)
         pose, stamp, trans, z_val = current_body_pose(s)
@@ -707,8 +759,11 @@ def main():
             ev = {
                 'state': phase,
                 'reason': '',
+                'pose': pose,
                 'body_pose': pose,
+                'distance': dist,
                 'command': list(cmd_vel),
+                'nav2_cmd': [nc['vx'], nc['wz']],
                 'at': now,
                 'goal_error': {'position_m': dist, 'heading_rad': yaw_err},
                 'measured_linear': linear,
@@ -719,6 +774,10 @@ def main():
                 'path': path_xy[::max(1, len(path_xy) // 100)],
             }
             status_pub.publish(String(data=json.dumps(ev)))
+            with mutex:
+                if not report['events'] or now - report['events'][-1]['at'] >= 0.20:
+                    ev_log = {k: v for k, v in ev.items() if k != 'path'}
+                    report['events'].append(ev_log)
 
         if time.monotonic() >= run_deadline and report['outcome'] == 'RUNNING':
             with mutex:
