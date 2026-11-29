@@ -75,7 +75,7 @@ def adapt_nav2_cmd(vx, wz, dist_to_goal, measured_linear, coast_lead=0.65):
 class LiveNav2Stack:
     """Manages private Nav2 map_server / planner_server / controller_server."""
 
-    def __init__(self, node, spin_once, map_yaml, work_dir, radius=0.45):
+    def __init__(self, node, spin_once, map_yaml, work_dir, radius=0.36):
         self.node = node
         self.spin_once = spin_once
         self.work_dir = Path(work_dir)
@@ -86,35 +86,7 @@ class LiveNav2Stack:
         self.controller = None
         self.follow_handle = None
 
-        common = {
-            'global_frame': 'embuddy_nav2/map',
-            'robot_base_frame': 'embuddy_nav2/base_link',
-            'use_sim_time': False,
-            'update_frequency': 5.0,
-            'publish_frequency': 2.0,
-            'robot_radius': radius,
-            'resolution': 0.05,
-            'track_unknown_space': True,
-            'transform_tolerance': 0.5,
-            'plugins': ['static_layer', 'inflation_layer'],
-            'static_layer': {
-                'plugin': 'nav2_costmap_2d::StaticLayer',
-                'map_topic': '/embuddy/nav2_live/map',
-                'map_subscribe_transient_local': True,
-            },
-            'inflation_layer': {
-                'plugin': 'nav2_costmap_2d::InflationLayer',
-                'inflation_radius': radius + 0.18,
-                'cost_scaling_factor': 3.0,
-            },
-        }
-        local = copy.deepcopy(common)
-        local['rolling_window'] = True
-        local['width'] = 8
-        local['height'] = 8
-        local['plugins'] = ['obstacle_layer', 'inflation_layer']
-        local.pop('static_layer', None)
-        local['obstacle_layer'] = {
+        obs_layer = {
             'plugin': 'nav2_costmap_2d::ObstacleLayer',
             'enabled': True,
             'observation_sources': 'points',
@@ -125,10 +97,39 @@ class LiveNav2Stack:
                 'clearing': True,
                 'min_obstacle_height': 0.40,
                 'max_obstacle_height': 2.0,
-                'obstacle_max_range': 6.0,
-                'raytrace_max_range': 7.0,
+                'obstacle_max_range': 2.8,
+                'raytrace_max_range': 3.5,
             },
         }
+        common = {
+            'global_frame': 'embuddy_nav2/map',
+            'robot_base_frame': 'embuddy_nav2/base_link',
+            'use_sim_time': False,
+            'update_frequency': 5.0,
+            'publish_frequency': 2.0,
+            'robot_radius': radius,
+            'resolution': 0.05,
+            'track_unknown_space': True,
+            'transform_tolerance': 0.5,
+            'plugins': ['static_layer', 'obstacle_layer', 'inflation_layer'],
+            'static_layer': {
+                'plugin': 'nav2_costmap_2d::StaticLayer',
+                'map_topic': '/embuddy/nav2_live/map',
+                'map_subscribe_transient_local': True,
+            },
+            'obstacle_layer': copy.deepcopy(obs_layer),
+            'inflation_layer': {
+                'plugin': 'nav2_costmap_2d::InflationLayer',
+                'inflation_radius': radius + 0.14,
+                'cost_scaling_factor': 5.0,
+            },
+        }
+        local = copy.deepcopy(common)
+        local['rolling_window'] = True
+        local['width'] = 6
+        local['height'] = 6
+        local['plugins'] = ['obstacle_layer', 'inflation_layer']
+        local.pop('static_layer', None)
         params = {
             'map_server': {
                 'ros__parameters': {
@@ -163,7 +164,7 @@ class LiveNav2Stack:
                     'progress_checker': {
                         'plugin': 'nav2_controller::SimpleProgressChecker',
                         'required_movement_radius': 0.15,
-                        'movement_time_allowance': 20.0,
+                        'movement_time_allowance': 10.0,
                     },
                     'goal_checker': {
                         'plugin': 'nav2_controller::SimpleGoalChecker',
@@ -173,18 +174,21 @@ class LiveNav2Stack:
                     },
                     'FollowPath': {
                         'plugin': 'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController',
-                        'desired_linear_vel': 0.50,
-                        'lookahead_dist': 0.95,
-                        'min_lookahead_dist': 0.75,
-                        'max_lookahead_dist': 1.50,
-                        'lookahead_time': 1.6,
+                        'desired_linear_vel': 0.52,
+                        'lookahead_dist': 0.90,
+                        'min_lookahead_dist': 0.70,
+                        'max_lookahead_dist': 1.40,
+                        'lookahead_time': 1.5,
                         'use_velocity_scaled_lookahead_dist': True,
                         'use_rotate_to_heading': True,
-                        'rotate_to_heading_angular_vel': 0.42,
+                        'rotate_to_heading_angular_vel': 0.44,
                         'rotate_to_heading_min_angle': 1.00,
                         'min_approach_linear_velocity': 0.20,
+                        'use_cost_regulated_linear_velocity_scaling': True,
+                        'cost_scaling_dist': 0.55,
+                        'cost_scaling_gain': 0.80,
                         'use_collision_detection': True,
-                        'max_allowed_time_to_collision_up_to_carrot': 1.2,
+                        'max_allowed_time_to_collision_up_to_carrot': 0.55,
                     },
                 }
             },
@@ -206,11 +210,13 @@ class LiveNav2Stack:
         from nav2_msgs.action import ComputePathToPose, FollowPath
         from rclpy.action import ActionClient
 
-        for pkg, exe in [
+        nodes = [
             ('nav2_map_server', 'map_server'),
             ('nav2_planner', 'planner_server'),
             ('nav2_controller', 'controller_server'),
-        ]:
+        ]
+        # Launch all 3 Nav2 processes in parallel to cut cold-start latency in half
+        for pkg, exe in nodes:
             log = (self.work_dir / f'{exe}.log').open('w')
             self.logs.append(log)
             cmd = [
@@ -223,6 +229,8 @@ class LiveNav2Stack:
             self.processes.append(
                 subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             )
+
+        for _, exe in nodes:
             client = self.node.create_client(ChangeState, f'/{exe}/change_state')
             end = time.monotonic() + 20.0
             while not client.service_is_ready() and time.monotonic() < end:
@@ -522,7 +530,7 @@ def main():
             n = np.asarray(bundle['floor_normal'])
             h = map_points @ n + bundle['floor_offset']
             d2 = (map_points[:, 0] - float(pose[0])) ** 2 + (map_points[:, 1] - float(pose[1])) ** 2
-            mask = np.isfinite(map_points).all(1) & (h >= 0.42) & (h < 2.0) & (d2 >= 0.55 ** 2)
+            mask = np.isfinite(map_points).all(1) & (h >= 0.42) & (h < 2.0) & (d2 >= 0.55 ** 2) & (d2 <= 3.0 ** 2)
             sel = map_points[mask]
             sel_h = h[mask]
             if len(sel) >= 5:
@@ -613,12 +621,12 @@ def main():
                 pass
 
     nav2_work = a.output.parent / ('nav2_work_' + a.output.stem)
-    nav2 = LiveNav2Stack(node, pump_nav2, a.map / 'map.yaml', nav2_work, radius=0.45)
+    nav2 = LiveNav2Stack(node, pump_nav2, a.map / 'map.yaml', nav2_work, radius=0.36)
     writer_thread = threading.Thread(target=writer, daemon=True)
     writer_thread.start()
 
     try:
-        # 1. Preflight wait for healthy localization + sensors
+        # 1. Preflight wait for healthy localization + sensors (fast 0.3s settle)
         preflight_end = time.monotonic() + 15.0
         ready_at = None
         while not quit_ev.is_set():
@@ -637,10 +645,10 @@ def main():
             if ready_at is None:
                 ready_at = now
                 reference = {k: list(s[k]['position']) for k in ('joints', 'feedback')}
-            if now - ready_at >= 1.5:
+            if now - ready_at >= 0.3:
                 break
 
-        # Compute initial body pose and start Nav2
+        # Compute initial body pose and start Nav2 (parallel node launch)
         with mutex:
             s = dict(data)
         pose, stamp, trans, z_val = current_body_pose(s)
@@ -648,9 +656,9 @@ def main():
         publish_nav2_state(pose, 0.0, 0.0, pts)
 
         nav2.start()
-        # Publish a few TF/odom frames so Nav2 costmaps synchronize
-        for _ in range(10):
-            rclpy.spin_once(node, timeout_sec=0.05)
+        # Brief 2-frame sync (pump_nav2 already streamed TF at 20Hz during start)
+        for _ in range(2):
+            rclpy.spin_once(node, timeout_sec=0.04)
             with mutex:
                 s = dict(data)
             pose, stamp, trans, z_val = current_body_pose(s)
@@ -704,7 +712,7 @@ def main():
             with mutex:
                 command.update(at=time.monotonic(), velocity=ZERO, ready=False)
             if pub:
-                for _ in range(15):
+                for _ in range(5):
                     emit(ZERO)
                     time.sleep(0.01)
             st_name = point.get('name', str(point.get('id', target_idx)))
@@ -752,15 +760,50 @@ def main():
                 reference = {k: list(s_ref[k]['position']) for k in ('joints', 'feedback')}
             history.clear()
 
-        # Plan first waypoint to verify connectivity (and return early on dry-run)
-        first_goal = [float(waypoints[0]['x']), float(waypoints[0]['y']), float(waypoints[0]['yaw'])]
-        path = nav2.plan(pose, first_goal)
-        path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
-        with mutex:
-            report['planned_path'] = path_xy
+        def prewarm_tts_async():
+            try:
+                speeches = [str(p.get('speech_text', '') or '').strip() for p in waypoints]
+                speeches = [s for s in speeches if s]
+                if not speeches:
+                    return
+                import tour_guide_gestures as tgg
+                spk = tgg.VoiceSpeaker(voice='Ethan', enabled=True)
+                for txt in speeches:
+                    if quit_ev.is_set():
+                        break
+                    spk.prepare(txt)
+            except Exception:
+                pass
 
+        if a.execute:
+            threading.Thread(target=prewarm_tts_async, daemon=True).start()
+
+        def plan_with_retry(goal_pose, deadline_t, st_idx, st_name):
+            """规划路径；若面前暂时有行人挡路则自动等待并周期重规划绕行，不轻易中止导览"""
+            last_try = 0.0
+            while not quit_ev.is_set() and time.monotonic() < deadline_t:
+                pump_nav2()
+                now_t = time.monotonic()
+                if now_t - last_try < 0.6:
+                    continue
+                last_try = now_t
+                with mutex:
+                    s_cur = dict(data)
+                p_cur, _, tr_cur, _ = current_body_pose(s_cur)
+                publish_nav2_state(p_cur, 0.0, 0.0, transform_points(xyz_view(s_cur['cloud']['message']), tr_cur))
+                try:
+                    return nav2.plan(p_cur, goal_pose)
+                except Exception:
+                    write_progress(st_idx, 'WAITING_PERSON', f'站点「{st_name}」前方有行人，正在自动绕行或等待让路')
+            return None
+
+        # Plan first waypoint to verify connectivity (dry-run fails fast; live retries past people)
+        first_goal = [float(waypoints[0]['x']), float(waypoints[0]['y']), float(waypoints[0]['yaw'])]
         if not a.execute:
+            path = nav2.plan(pose, first_goal)
+            path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
             with mutex:
+                report['planned_path'] = path_xy
                 report.update(outcome='TRIAL_READY', reason='Nav2 SmacPlanner2D path verified (dry run)')
             return 0
 
@@ -779,23 +822,26 @@ def main():
             st_name = point.get('name', str(point.get('id', st_idx)))
             write_progress(st_idx, 'NAV2_FOLLOWING', f'正在前往站点「{st_name}」', force=True)
 
-            if st_idx > 1:
-                # Re-read latest pose and plan immediately on the warm Nav2 stack (<0.1s)
+            run_deadline = time.monotonic() + a.seconds
+            path = plan_with_retry(goal, run_deadline, st_idx, st_name)
+            if path is None:
+                leg_outcome = 'CANCELLED' if quit_ev.is_set() else 'STOPPED'
+                leg_reason = 'Cancelled' if quit_ev.is_set() else 'Nav2 plan timeout (blocked)'
+                results.append({'index': st_idx, 'point_id': point.get('id', st_idx), 'outcome': leg_outcome, 'reason': leg_reason})
                 with mutex:
-                    s = dict(data)
-                pose, stamp, trans, z_val = current_body_pose(s)
-                publish_nav2_state(pose, 0.0, 0.0, transform_points(xyz_view(s['cloud']['message']), trans))
-                path = nav2.plan(pose, goal)
-                path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
-                with mutex:
-                    report['planned_path'] = path_xy
+                    report.update(outcome=leg_outcome, reason=leg_reason)
+                all_succeeded = False
+                break
+
+            path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
+            with mutex:
+                report['planned_path'] = path_xy
 
             nav2.start_follow(path)
             turn_ctrl = PredictiveTurn(revalidate_progress=True)
             phase = 'NAV2_FOLLOWING'
             rest_at = None
-            run_deadline = time.monotonic() + a.seconds
-            replans = 0
+            last_replan_at = 0.0
             last_tick = time.monotonic()
             leg_outcome = 'RUNNING'
             leg_reason = ''
@@ -850,19 +896,16 @@ def main():
                     elif now - nc['at'] <= 0.6:
                         cmd_vel = adapt_nav2_cmd(nc['vx'], nc['wz'], dist, linear, coast_lead=0.65)
                     else:
+                        # Person or dynamic obstacle paused RPP -> continuously replan around them instead of aborting
                         cmd_vel = ZERO
-                        if linear < 0.05 and replans < 2:
-                            replans += 1
+                        if now - last_replan_at >= 0.8:
+                            last_replan_at = now
                             try:
                                 path = nav2.plan(pose, goal)
                                 path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
                                 nav2.start_follow(path)
-                            except Exception as exc:
-                                leg_outcome = 'STOPPED'
-                                leg_reason = f'Nav2 replan failed: {exc}'
-                                with mutex:
-                                    report.update(outcome='STOPPED', reason=leg_reason)
-                                break
+                            except Exception:
+                                write_progress(st_idx, 'WAITING_PERSON', f'前方有行人，等待让路或绕行前往「{st_name}」')
                 elif phase == 'ALIGNING':
                     if abs(yaw_err) <= a.heading_tolerance and abs(angular) < 0.05:
                         phase = 'SETTLING'
@@ -874,8 +917,8 @@ def main():
                 else:  # SETTLING
                     cmd_vel = ZERO
                     has_script = bool((point.get('speech_text') or '').strip() or (point.get('gesture') or '').strip())
-                    effective_hold = min(a.hold_sec, 0.8) if has_script else a.hold_sec
-                    if abs(linear) < 0.04 and abs(angular) < 0.05:
+                    effective_hold = min(a.hold_sec, 0.35) if has_script else min(a.hold_sec, 0.8)
+                    if abs(linear) < 0.06 and abs(angular) < 0.08:
                         if rest_at is None:
                             rest_at = now
                         elif now - rest_at >= effective_hold:

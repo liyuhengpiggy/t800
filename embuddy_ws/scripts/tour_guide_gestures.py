@@ -269,7 +269,7 @@ class TourGestureController(Node):
         self._mode_pub.publish(req)
         deadline = time.monotonic() + timeout_sec
         while rclpy.ok() and time.monotonic() < deadline:
-            rclpy.spin_once(self, timeout_sec=0.05)
+            rclpy.spin_once(self, timeout_sec=0.02)
             if self._motion_state is not None and self._motion_state.current_motion_task == target_mode:
                 print(f"[运控] 已切换到 {target_mode}", flush=True)
                 return
@@ -278,7 +278,7 @@ class TourGestureController(Node):
     def wait_ready(self, timeout_sec: float = 8.0) -> None:
         deadline = time.monotonic() + timeout_sec
         while rclpy.ok() and time.monotonic() < deadline:
-            rclpy.spin_once(self, timeout_sec=0.05)
+            rclpy.spin_once(self, timeout_sec=0.02)
             if (
                 self._motion_state is not None
                 and self._plan_state is not None
@@ -298,7 +298,7 @@ class TourGestureController(Node):
 
         idle_deadline = time.monotonic() + 5.0
         while rclpy.ok() and time.monotonic() < idle_deadline:
-            rclpy.spin_once(self, timeout_sec=0.05)
+            rclpy.spin_once(self, timeout_sec=0.02)
             if self._plan_state.status == JointMotionPlanState.IDLE:
                 return
         raise RuntimeError(f"上肢规划器未就绪，当前 status={self._plan_state.status}")
@@ -907,7 +907,7 @@ def _run_action_synced_with_speech(
         ctrl.speech_done_event = None
         ctrl.suppress_neutral = False
         player.join(timeout=2.0)
-        action_neutral(ctrl, duration=1.0, force=True)
+        action_neutral(ctrl, duration=0.8, force=True)
 
 
 def run_tour_loop(
@@ -997,7 +997,7 @@ def main():
     finally:
         try:
             if not ctrl.is_neutral:
-                action_neutral(ctrl, duration=1.0, force=True)
+                action_neutral(ctrl, duration=0.8, force=True)
         except Exception:
             pass
         if not args.keep_balance:
