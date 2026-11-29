@@ -31,7 +31,7 @@
 <div class="section-divider"></div><h2>实机点到点导航</h2>
 <label for="navigationTarget">执行目标</label><select id="navigationTarget"><option value="route">按路线顺序逐站前往</option></select>
 <label for="arrivalMode">停靠方式</label><select id="arrivalMode"><option value="tour">导览停靠 · 40厘米 / 15°</option><option value="saved">使用保存点位的精度</option></select><p class="muted">导览停靠保留有效速度、提前停车；停稳并满足容差后才算到站。</p>
-<label for="navigationController">导航控制器</label><select id="navigationController"><option value="standard">标准</option><option value="goal_seeking">连续纠偏（试验）</option></select>
+<label for="navigationController">导航控制器</label><select id="navigationController"><option value="standard">标准</option><option value="nav2">Nav2 平滑避障（Smac+RPP）</option><option value="goal_seeking">连续纠偏（试验）</option></select>
 <label class="navigation-attended"><input id="navigationAttended" type="checkbox">目标通道空地已确认，手柄回中且有人待命</label>
 <button class="secondary wide" id="checkNavigation" disabled>无运动检查</button><button class="primary wide" id="startNavigation" disabled>开始实机导航</button><p class="footnote" id="navigationReason">选择已保存路线并完成定位。</p></div></section>
 <section class="panel-page" id="page-interaction" hidden><div class="page-heading"><span class="step-number">04</span><div><h1>语音与导览动作</h1><p>控制语音对话、触发 22 套上肢+灵巧手动作，并为每个点位配置讲解台词与配套动作。</p></div></div>

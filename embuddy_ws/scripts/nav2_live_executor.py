@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+"""Real-robot Nav2 (SmacPlanner2D + RegulatedPurePursuit) executor for T800 Pro.
+
+Runs real Nav2 lifecycle nodes using the private /home/ubuntu/embuddy_nav2_overlay
+environment, bridges live map_localizer pose & filtered 3D obstacles into Nav2,
+adapts Nav2 cmd_vel through a T800 Pro deadband/coast velocity adapter, and
+retains all factory safety gates (gamepad takeover, rl_basic, head/waist hold,
+pose step guard, 100Hz independent command writer).
+"""
+import argparse
+import copy
+import fcntl
+import hashlib
+import json
+import math
+import os
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+import yaml
+from scipy.spatial.transform import Rotation
+
+from map_bundle import verify_bundle
+from motion_jog_guard import ZERO, inhibit
+from navigation_feedback import PoseTransformPairs
+from navigation_policy import load_policy
+from navigation_pose_guard import pose_step_fault
+from predictive_turn import PredictiveTurn
+from embuddy_mapping.cloud_exclusion import FILTERED_TOPIC
+
+
+def wrap_angle(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def adapt_nav2_cmd(vx, wz, dist_to_goal, measured_linear, coast_lead=0.65):
+    """Map Nav2 RPP SI velocity (vx, wz) into T800 Pro rl_basic input space.
+
+    Clears the factory ~0.2 deadband symmetrically for forward/left/right and
+    applies early zero-command coasting to compensate for the 0.1 Hz LPF tail.
+    """
+    if not (math.isfinite(vx) and math.isfinite(wz)):
+        return ZERO
+    # Early coast brake when approaching the goal at speed
+    if dist_to_goal <= coast_lead and measured_linear > 0.12:
+        cmd_x = 0.0
+    elif vx > 0.04:
+        cmd_x = min(0.80, 0.32 + (min(vx, 0.55) / 0.55) * 0.48)
+    else:
+        cmd_x = 0.0
+
+    if abs(wz) > 0.04:
+        mag = min(0.50, 0.36 + (min(abs(wz), 0.45) / 0.45) * 0.14)
+        cmd_z = math.copysign(mag, wz)
+    else:
+        cmd_z = 0.0
+    return (float(cmd_x), 0.0, float(cmd_z))
+
+
+class LiveNav2Stack:
+    """Manages private Nav2 map_server / planner_server / controller_server."""
+
+    def __init__(self, node, spin_once, map_yaml, work_dir, radius=0.45):
+        self.node = node
+        self.spin_once = spin_once
+        self.work_dir = Path(work_dir)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.processes = []
+        self.logs = []
+        self.planner = None
+        self.controller = None
+        self.follow_handle = None
+
+        common = {
+            'global_frame': 'embuddy_nav2/map',
+            'robot_base_frame': 'embuddy_nav2/base_link',
+            'use_sim_time': False,
+            'update_frequency': 5.0,
+            'publish_frequency': 2.0,
+            'robot_radius': radius,
+            'resolution': 0.05,
+            'track_unknown_space': True,
+            'transform_tolerance': 0.5,
+            'plugins': ['static_layer', 'inflation_layer'],
+            'static_layer': {
+                'plugin': 'nav2_costmap_2d::StaticLayer',
+                'map_subscribe_transient_local': True,
+            },
+            'inflation_layer': {
+                'plugin': 'nav2_costmap_2d::InflationLayer',
+                'inflation_radius': radius + 0.18,
+                'cost_scaling_factor': 3.0,
+            },
+        }
+        local = copy.deepcopy(common)
+        local['rolling_window'] = True
+        local['width'] = 8
+        local['height'] = 8
+        local['plugins'] = ['static_layer', 'obstacle_layer', 'inflation_layer']
+        local['obstacle_layer'] = {
+            'plugin': 'nav2_costmap_2d::ObstacleLayer',
+            'enabled': True,
+            'observation_sources': 'points',
+            'points': {
+                'topic': '/embuddy/nav2_live/obstacles',
+                'data_type': 'PointCloud2',
+                'marking': True,
+                'clearing': True,
+                'min_obstacle_height': 0.25,
+                'max_obstacle_height': 2.1,
+                'obstacle_max_range': 6.0,
+                'raytrace_max_range': 7.0,
+            },
+        }
+        params = {
+            'map_server': {
+                'ros__parameters': {
+                    'yaml_filename': str(Path(map_yaml).resolve()),
+                    'frame_id': 'embuddy_nav2/map',
+                    'use_sim_time': False,
+                }
+            },
+            'planner_server': {
+                'ros__parameters': {
+                    'use_sim_time': False,
+                    'planner_plugins': ['GridBased'],
+                    'GridBased': {
+                        'plugin': 'nav2_smac_planner/SmacPlanner2D',
+                        'allow_unknown': False,
+                        'tolerance': 0.25,
+                        'max_planning_time': 1.5,
+                    },
+                }
+            },
+            'global_costmap': {'global_costmap': {'ros__parameters': common}},
+            'local_costmap': {'local_costmap': {'ros__parameters': local}},
+            'controller_server': {
+                'ros__parameters': {
+                    'use_sim_time': False,
+                    'controller_frequency': 10.0,
+                    'odom_topic': '/embuddy/nav2_live/odom',
+                    'progress_checker_plugin': 'progress_checker',
+                    'goal_checker_plugins': ['goal_checker'],
+                    'controller_plugins': ['FollowPath'],
+                    'progress_checker': {
+                        'plugin': 'nav2_controller::SimpleProgressChecker',
+                        'required_movement_radius': 0.15,
+                        'movement_time_allowance': 20.0,
+                    },
+                    'goal_checker': {
+                        'plugin': 'nav2_controller::SimpleGoalChecker',
+                        'xy_goal_tolerance': 0.65,
+                        'yaw_goal_tolerance': math.radians(25.0),
+                        'stateful': True,
+                    },
+                    'FollowPath': {
+                        'plugin': 'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController',
+                        'desired_linear_vel': 0.50,
+                        'lookahead_dist': 0.85,
+                        'min_lookahead_dist': 0.55,
+                        'max_lookahead_dist': 1.30,
+                        'lookahead_time': 1.6,
+                        'use_velocity_scaled_lookahead_dist': True,
+                        'use_rotate_to_heading': True,
+                        'rotate_to_heading_angular_vel': 0.42,
+                        'rotate_to_heading_min_angle': 0.45,
+                        'min_approach_linear_velocity': 0.20,
+                        'use_collision_detection': True,
+                        'max_allowed_time_to_collision_up_to_carrot': 1.2,
+                    },
+                }
+            },
+        }
+        self.params_file = self.work_dir / 'nav2_live_params.yaml'
+        self.params_file.write_text(yaml.safe_dump(params, sort_keys=False))
+
+    def _wait(self, future, timeout=20.0):
+        end = time.monotonic() + timeout
+        while not future.done() and time.monotonic() < end:
+            self.spin_once()
+        if not future.done():
+            raise TimeoutError('Nav2 service/action timeout')
+        return future.result()
+
+    def start(self):
+        from lifecycle_msgs.msg import Transition
+        from lifecycle_msgs.srv import ChangeState
+        from nav2_msgs.action import ComputePathToPose, FollowPath
+        from rclpy.action import ActionClient
+
+        for pkg, exe in [
+            ('nav2_map_server', 'map_server'),
+            ('nav2_planner', 'planner_server'),
+            ('nav2_controller', 'controller_server'),
+        ]:
+            log = (self.work_dir / f'{exe}.log').open('w')
+            self.logs.append(log)
+            cmd = [
+                'ros2', 'run', pkg, exe,
+                '--ros-args',
+                '--params-file', str(self.params_file),
+                '-r', 'cmd_vel:=/embuddy/nav2_live/cmd_vel',
+                '-r', 'map:=/embuddy/nav2_live/map',
+            ]
+            self.processes.append(
+                subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            )
+            client = self.node.create_client(ChangeState, f'/{exe}/change_state')
+            end = time.monotonic() + 20.0
+            while not client.service_is_ready() and time.monotonic() < end:
+                self.spin_once()
+            if not client.service_is_ready():
+                raise RuntimeError(f'Nav2 {exe} did not start')
+            for trans in (Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE):
+                req = ChangeState.Request()
+                req.transition.id = trans
+                if not self._wait(client.call_async(req), 25.0).success:
+                    raise RuntimeError(f'Nav2 {exe} lifecycle transition failed')
+            self.node.destroy_client(client)
+
+        self.planner = ActionClient(self.node, ComputePathToPose, 'compute_path_to_pose')
+        self.controller = ActionClient(self.node, FollowPath, 'follow_path')
+        end = time.monotonic() + 10.0
+        while not (self.planner.server_is_ready() and self.controller.server_is_ready()) and time.monotonic() < end:
+            self.spin_once()
+        if not (self.planner.server_is_ready() and self.controller.server_is_ready()):
+            raise RuntimeError('Nav2 action servers unavailable')
+
+    def _pose_msg(self, pose):
+        from geometry_msgs.msg import PoseStamped
+        m = PoseStamped()
+        m.header.frame_id = 'embuddy_nav2/map'
+        m.header.stamp = self.node.get_clock().now().to_msg()
+        m.pose.position.x = float(pose[0])
+        m.pose.position.y = float(pose[1])
+        m.pose.orientation.z = math.sin(float(pose[2]) / 2.0)
+        m.pose.orientation.w = math.cos(float(pose[2]) / 2.0)
+        return m
+
+    def plan(self, start_pose, goal_pose):
+        from nav2_msgs.action import ComputePathToPose
+        req = ComputePathToPose.Goal()
+        req.start = self._pose_msg(start_pose)
+        req.goal = self._pose_msg(goal_pose)
+        req.use_start = True
+        req.planner_id = 'GridBased'
+        handle = self._wait(self.planner.send_goal_async(req), 10.0)
+        if not handle.accepted:
+            raise RuntimeError('Nav2 SmacPlanner2D rejected goal')
+        res = self._wait(handle.get_result_async(), 10.0)
+        if res.status != 4 or not res.result.path.poses:
+            raise RuntimeError('No Nav2 path to goal')
+        return res.result.path
+
+    def start_follow(self, path):
+        from nav2_msgs.action import FollowPath
+        req = FollowPath.Goal()
+        req.path = path
+        req.controller_id = 'FollowPath'
+        req.goal_checker_id = 'goal_checker'
+        handle = self._wait(self.controller.send_goal_async(req), 10.0)
+        if not handle.accepted:
+            raise RuntimeError('Nav2 FollowPath rejected path')
+        self.follow_handle = handle
+        return handle
+
+    def cancel_follow(self):
+        if self.follow_handle is not None:
+            try:
+                self._wait(self.follow_handle.cancel_goal_async(), 5.0)
+            except Exception:
+                pass
+            self.follow_handle = None
+
+    def close(self):
+        for proc in self.processes:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGINT)
+                except ProcessLookupError:
+                    pass
+        for proc in self.processes:
+            try:
+                proc.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    proc.wait(timeout=4)
+                except Exception:
+                    pass
+        for log in self.logs:
+            try:
+                log.close()
+            except Exception:
+                pass
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('map', type=Path)
+    p.add_argument('--goal', nargs=3, type=float, required=True, metavar=('X', 'Y', 'YAW'))
+    p.add_argument('--execute', action='store_true')
+    p.add_argument('--position-tolerance', type=float, default=0.80)
+    p.add_argument('--heading-tolerance', type=float, default=math.radians(25.0))
+    p.add_argument('--hold-sec', type=float, default=1.5)
+    p.add_argument('--seconds', type=float, default=90.0)
+    p.add_argument('--output', type=Path, required=True)
+    # Accept and ignore legacy flags passed by route_execution
+    p.add_argument('--saved-point', action='store_true')
+    p.add_argument('--guided-tour', action='store_true')
+    a = p.parse_args()
+
+    root = Path(__file__).resolve().parents[1]
+    product = os.environ.get('PRODUCT', 't800pro')
+    bundle = json.loads((a.map / 'map_bundle.json').read_text())
+    verify_bundle(a.map, bundle)
+    policy = load_policy()
+    machine = hashlib.sha256(Path('/etc/machine-id').read_bytes()).hexdigest()
+    chain = json.loads((root / 'src/embuddy_perception/config' / ('t800pro_head_chain.json' if product == 't800pro' else 't800_head_chain.json')).read_text())
+
+    from embuddy_mapping.cloud_accumulator import xyz_view
+    from embuddy_mapping.registration import pose_matrix, transform_points
+    from embuddy_perception.head_mount_audit import base_to_imu
+    import rclpy
+    from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
+    from interface_protocol.msg import BodyVelCmd, GamepadKeys, JointCommand, JointState, MotionState
+    from nav_msgs.msg import Odometry
+    from rclpy.node import Node
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from rclpy.signals import SignalHandlerOptions
+    from sensor_msgs.msg import PointCloud2, PointField
+    from std_msgs.msg import String
+    from tf2_msgs.msg import TFMessage
+
+    lockfile = open('/tmp/embuddy_motion_control.lock', 'a')
+    fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
+    node = Node('embuddy_nav2_live_executor', enable_rosout=False, start_parameter_services=False)
+    qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE)
+
+    mutex = threading.RLock()
+    data = {'product': product}
+    reference = None
+    history = deque(maxlen=30)
+    joint_history = deque(maxlen=200)
+    nav2_cmd = {'at': 0.0, 'vx': 0.0, 'wz': 0.0}
+    quit_ev = threading.Event()
+    done_ev = threading.Event()
+    command = {'at': 0.0, 'velocity': ZERO, 'ready': False}
+    feedback_pairs = PoseTransformPairs()
+    report = {
+        'execute': a.execute,
+        'controller': 'nav2',
+        'motion_commands': False,
+        'product': product,
+        'machine_sha256': machine,
+        'map_version': bundle['map_version'],
+        'goal': a.goal,
+        'events': [],
+        'outcome': 'PREFLIGHT',
+        'nonzero_command_count': 0,
+        'peak_command': [0.0, 0.0, 0.0],
+    }
+
+    def save(key, **v):
+        with mutex:
+            now = time.monotonic()
+            entry = {'at': now, **v}
+            if key == 'joints':
+                joint_history.append((now, list(v['position'])))
+            elif key == 'pose' and joint_history:
+                nearest = min(joint_history, key=lambda row: abs(row[0] - now))
+                entry.update(joint_pair_delta_sec=abs(nearest[0] - now), paired_joint_position=nearest[1])
+            if key in ('pose', 'transform'):
+                m = v['message']
+                stamp = m.header.stamp.sec * 10**9 + m.header.stamp.nanosec
+                pair = feedback_pairs.push(key, stamp, entry)
+                if pair:
+                    data.update(pair)
+            else:
+                data[key] = entry
+
+    def on_odom(m):
+        q, x = m.pose.pose.orientation, m.pose.pose.position
+        vals = [x.x, x.y, x.z, q.x, q.y, q.z, q.w]
+        valid = all(math.isfinite(v) for v in vals) and 0.9 < sum(v * v for v in vals[3:]) < 1.1 and m.header.frame_id == 'device0/odom'
+        stamp = m.header.stamp.sec * 10**9 + m.header.stamp.nanosec
+        with mutex:
+            old = data.get('odom')
+            if old and (stamp <= old['stamp'] or math.dist(vals[:3], old['xyz']) > 0.2):
+                valid = False
+        save('odom', stamp=stamp, xyz=vals[:3], invalid=not valid)
+
+    def on_nav2_cmd(m):
+        with mutex:
+            nav2_cmd['at'] = time.monotonic()
+            nav2_cmd['vx'] = float(m.linear.x)
+            nav2_cmd['wz'] = float(m.angular.z)
+
+    for t, topic, cb in [
+        (MotionState, '/motion/motion_state', lambda m: save('motion', state=m.current_motion_task)),
+        (JointState, '/hardware/joint_state', lambda m: save('joints', position=list(map(float, m.position)))),
+        (JointCommand, '/hardware/joint_command_feedback', lambda m: save('feedback', position=list(map(float, m.position)))),
+        (GamepadKeys, '/hardware/gamepad_keys', lambda m: save('gamepad', connected=bool(m.hardware_connected), digital=list(map(int, m.digital_states)), analog=list(map(float, m.analog_states)))),
+        (Odometry, '/manifold/ODIN2/device0/odometry', on_odom),
+        (PoseStamped, '/embuddy/localization/sensor_pose', lambda m: save('pose', message=m)),
+        (TransformStamped, '/embuddy/localization/map_to_odom', lambda m: save('transform', message=m)),
+        (PointCloud2, FILTERED_TOPIC, lambda m: save('cloud', message=m)),
+        (String, '/embuddy/localization/status', lambda m: save('localization', value=json.loads(m.data))),
+    ]:
+        node.create_subscription(t, topic, cb, qos)
+    node.create_subscription(Twist, '/embuddy/nav2_live/cmd_vel', on_nav2_cmd, 10)
+
+    pub = node.create_publisher(BodyVelCmd, '/motion/body_vel_cmd', qos) if a.execute else None
+    status_pub = node.create_publisher(String, '/embuddy/navigation/execution_status', 10)
+    tf_pub = node.create_publisher(TFMessage, '/tf', 10)
+    odom_pub = node.create_publisher(Odometry, '/embuddy/nav2_live/odom', 10)
+    obs_pub = node.create_publisher(PointCloud2, '/embuddy/nav2_live/obstacles', qos)
+
+    def graph():
+        competitors = [
+            e.node_name
+            for topic in ['/motion/body_vel_cmd', '/motion/set_motion_state', '/motion/joint_override_command',
+                          '/motion/joint_motion_plan/request', '/gmr/current_retarget_obs', '/gmr/dagger_frame',
+                          '/io_teleop/pico_controller_input']
+            for e in node.get_publishers_info_by_topic(topic)
+            if not (topic == '/motion/body_vel_cmd' and e.node_name == node.get_name())
+        ]
+        receivers = node.get_subscriptions_info_by_topic('/motion/body_vel_cmd')
+        if any(e.node_name != 'locomotion_interface_node' for e in receivers):
+            competitors.append('unexpected_subscriber')
+        save('graph', competitors=competitors, subscribers=len(receivers))
+
+    node.create_timer(0.1, graph)
+
+    def gate(s, now, moving=False):
+        reason = inhibit(s, now, reference, commissioning=moving)
+        if reason:
+            return reason
+        for key in ['pose', 'transform', 'localization']:
+            if key not in s or not 0 <= now - s[key]['at'] < 0.35:
+                return 'stale_' + key
+        if 'cloud' not in s or not 0 <= now - s['cloud']['at'] < 0.55:
+            return 'stale_cloud'
+        loc = s['localization']['value']
+        pose_m, tf_m, cloud_m = s['pose']['message'], s['transform']['message'], s['cloud']['message']
+        if not loc.get('valid') or loc.get('state') != 'LOCALIZED':
+            return 'localization_invalid'
+        if loc.get('map_version') != bundle['map_version'] or loc.get('map_sha256') != bundle['source_pcd_sha256']:
+            return 'map_mismatch'
+        def stamp(m):
+            return m.header.stamp.sec * 10**9 + m.header.stamp.nanosec
+        if abs(stamp(pose_m) - stamp(tf_m)) > 150000000 or abs(stamp(cloud_m) - stamp(tf_m)) > 450000000:
+            return 'source_pair_mismatch'
+        if s['pose'].get('joint_pair_delta_sec', float('inf')) > 0.08:
+            return 'fixed_joint_receipt_pair_mismatch'
+        return ''
+
+    def publish_nav2_state(pose, linear, angular, map_points):
+        stamp = node.get_clock().now().to_msg()
+        tf_m = TransformStamped()
+        tf_m.header.stamp = stamp
+        tf_m.header.frame_id = 'embuddy_nav2/map'
+        tf_m.child_frame_id = 'embuddy_nav2/base_link'
+        tf_m.transform.translation.x = float(pose[0])
+        tf_m.transform.translation.y = float(pose[1])
+        tf_m.transform.rotation.z = math.sin(float(pose[2]) / 2.0)
+        tf_m.transform.rotation.w = math.cos(float(pose[2]) / 2.0)
+        tf_pub.publish(TFMessage(transforms=[tf_m]))
+
+        od = Odometry()
+        od.header.stamp = stamp
+        od.header.frame_id = 'embuddy_nav2/map'
+        od.child_frame_id = 'embuddy_nav2/base_link'
+        od.pose.pose.position.x = float(pose[0])
+        od.pose.pose.position.y = float(pose[1])
+        od.pose.pose.orientation.z = math.sin(float(pose[2]) / 2.0)
+        od.pose.pose.orientation.w = math.cos(float(pose[2]) / 2.0)
+        od.twist.twist.linear.x = float(linear)
+        od.twist.twist.angular.z = float(angular)
+        odom_pub.publish(od)
+
+        if len(map_points):
+            n = np.asarray(bundle['floor_normal'])
+            h = map_points @ n + bundle['floor_offset']
+            sel = map_points[np.isfinite(map_points).all(1) & (h >= max(0.25, policy.get('ignore_below_m', 0.25))) & (h < 2.1)]
+            if len(sel) >= 5:
+                pts = sel[::max(1, len(sel) // 2500)].astype(np.float32)
+                pc = PointCloud2()
+                pc.header.stamp = stamp
+                pc.header.frame_id = 'embuddy_nav2/map'
+                pc.height = 1
+                pc.width = len(pts)
+                pc.fields = [PointField(name=nm, offset=i * 4, datatype=7, count=1) for i, nm in enumerate(('x', 'y', 'z'))]
+                pc.point_step = 12
+                pc.row_step = 12 * len(pts)
+                pc.is_dense = True
+                pc.data = pts.tobytes()
+                obs_pub.publish(pc)
+
+    def emit(value):
+        if pub:
+            m = BodyVelCmd()
+            m.header.frame_id = 'body'
+            m.header.stamp = node.get_clock().now().to_msg()
+            m.linear_velocity = list(value[:2])
+            m.yaw_velocity = float(value[2])
+            pub.publish(m)
+            with mutex:
+                report['motion_commands'] = True
+                report['nonzero_command_count'] += int(any(abs(v) > 1e-6 for v in value))
+                report['peak_command'] = [max(old, abs(v)) for old, v in zip(report['peak_command'], value)]
+
+    old_sigs = {sig: signal.signal(sig, lambda *_: quit_ev.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+    def writer():
+        started = False
+        previous = time.monotonic()
+        while not done_ev.is_set() and not quit_ev.is_set():
+            now = time.monotonic()
+            with mutex:
+                s = dict(data)
+                c = dict(command)
+            if c['ready']:
+                reason = gate(s, now, True)
+                if reason or now - c['at'] > 0.25 or now - previous > 0.08:
+                    with mutex:
+                        report.update(outcome='ABORTED', reason=reason or 'writer_or_controller_deadline')
+                    quit_ev.set()
+                    emit(ZERO)
+                    break
+                emit(c['velocity'])
+                started = True
+            previous = now
+            quit_ev.wait(0.01)
+        if started:
+            for _ in range(250):
+                emit(ZERO)
+                with mutex:
+                    pad = data.get('gamepad', {})
+                if any(pad.get('digital', [])) or any(abs(v) > 0.08 for v in pad.get('analog', [])):
+                    break
+                time.sleep(0.01)
+
+    nav2_work = a.output.parent / ('nav2_work_' + a.output.stem)
+    nav2 = LiveNav2Stack(node, lambda: rclpy.spin_once(node, timeout_sec=0.02), a.map / 'map.yaml', nav2_work, radius=0.45)
+    writer_thread = threading.Thread(target=writer, daemon=True)
+    writer_thread.start()
+
+    try:
+        # 1. Preflight wait for healthy localization + sensors
+        preflight_end = time.monotonic() + 15.0
+        ready_at = None
+        while not quit_ev.is_set():
+            rclpy.spin_once(node, timeout_sec=0.02)
+            now = time.monotonic()
+            with mutex:
+                s = dict(data)
+            reason = gate(s, now, False)
+            if reason:
+                ready_at = None
+                if now > preflight_end:
+                    with mutex:
+                        report.update(outcome='REFUSED', reason=reason)
+                    raise SystemExit(1)
+                continue
+            if ready_at is None:
+                ready_at = now
+                reference = {k: list(s[k]['position']) for k in ('joints', 'feedback')}
+            if now - ready_at >= 1.5:
+                break
+
+        # Compute initial body pose and start Nav2
+        def current_body_pose(s):
+            m = s['pose']['message']
+            p0, q = m.pose.position, m.pose.orientation
+            mat = pose_matrix([p0.x, p0.y, p0.z], [q.x, q.y, q.z, q.w]) @ np.linalg.inv(base_to_imu(chain, s['pose']['paired_joint_position']))
+            pose = [float(mat[0, 3]), float(mat[1, 3]), float(Rotation.from_matrix(mat[:3, :3]).as_euler('xyz')[2])]
+            stamp = m.header.stamp.sec * 10**9 + m.header.stamp.nanosec
+            t = s['transform']['message'].transform
+            trans = pose_matrix([t.translation.x, t.translation.y, t.translation.z], [t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w])
+            return pose, stamp, trans, float(mat[2, 3])
+
+        with mutex:
+            s = dict(data)
+        pose, stamp, trans, z_val = current_body_pose(s)
+        pts = transform_points(xyz_view(s['cloud']['message']), trans)
+        publish_nav2_state(pose, 0.0, 0.0, pts)
+
+        nav2.start()
+        # Publish a few TF/odom frames so Nav2 costmaps synchronize
+        for _ in range(10):
+            rclpy.spin_once(node, timeout_sec=0.05)
+            with mutex:
+                s = dict(data)
+            pose, stamp, trans, z_val = current_body_pose(s)
+            publish_nav2_state(pose, 0.0, 0.0, transform_points(xyz_view(s['cloud']['message']), trans))
+
+        path = nav2.plan(pose, a.goal)
+        path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
+        with mutex:
+            report['planned_path'] = path_xy
+
+        if not a.execute:
+            with mutex:
+                report.update(outcome='TRIAL_READY', reason='Nav2 SmacPlanner2D path verified (dry run)')
+            return 0
+
+        # 2. Active Nav2 closed-loop following + final alignment
+        nav2.start_follow(path)
+        turn_ctrl = PredictiveTurn(revalidate_progress=True)
+        phase = 'NAV2_FOLLOWING'
+        rest_at = None
+        run_deadline = time.monotonic() + a.seconds
+        replans = 0
+        last_tick = time.monotonic()
+
+        with mutex:
+            report['outcome'] = 'RUNNING'
+
+        while not quit_ev.is_set() and time.monotonic() < run_deadline:
+            rclpy.spin_once(node, timeout_sec=0.02)
+            now = time.monotonic()
+            if now - last_tick < 0.08:
+                continue
+            last_tick = now
+            with mutex:
+                s = dict(data)
+                nc = dict(nav2_cmd)
+            reason = gate(s, now, True)
+            if reason:
+                with mutex:
+                    report.update(outcome='ABORTED', reason=reason)
+                break
+            pose, stamp, trans, z_val = current_body_pose(s)
+            if history:
+                fault, _ = pose_step_fault(history[-1][1], pose, history[-1][2], stamp, history[-1][3], trans, z_val)
+                if fault:
+                    with mutex:
+                        report.update(outcome='ABORTED', reason=fault)
+                    break
+                prior = min(history, key=lambda row: abs(row[0] - (now - 0.6)))
+                dt = max(0.05, now - prior[0])
+                linear = math.dist(pose[:2], prior[1][:2]) / dt
+                angular = wrap_angle(pose[2] - prior[1][2]) / dt
+            else:
+                linear = angular = 0.0
+            history.append((now, pose, stamp, trans.copy()))
+            pts = transform_points(xyz_view(s['cloud']['message']), trans)
+            publish_nav2_state(pose, linear, angular, pts)
+
+            dist = math.dist(pose[:2], a.goal[:2])
+            yaw_err = wrap_angle(a.goal[2] - pose[2])
+
+            if phase == 'NAV2_FOLLOWING':
+                if dist <= a.position_tolerance:
+                    nav2.cancel_follow()
+                    phase = 'ALIGNING' if abs(yaw_err) > a.heading_tolerance else 'SETTLING'
+                    turn_ctrl.reset()
+                    rest_at = None
+                    cmd_vel = ZERO
+                elif now - nc['at'] <= 0.6:
+                    cmd_vel = adapt_nav2_cmd(nc['vx'], nc['wz'], dist, linear, coast_lead=0.65)
+                else:
+                    # Nav2 stopped publishing (e.g. obstacle or finished early) -> try replan
+                    cmd_vel = ZERO
+                    if linear < 0.05 and replans < 2:
+                        replans += 1
+                        try:
+                            path = nav2.plan(pose, a.goal)
+                            path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
+                            nav2.start_follow(path)
+                        except Exception as exc:
+                            with mutex:
+                                report.update(outcome='STOPPED', reason=f'Nav2 replan failed: {exc}')
+                            break
+            elif phase == 'ALIGNING':
+                if abs(yaw_err) <= a.heading_tolerance and abs(angular) < 0.05:
+                    phase = 'SETTLING'
+                    rest_at = None
+                    cmd_vel = ZERO
+                else:
+                    wz = turn_ctrl.update(now, yaw_err, angular, a.heading_tolerance)
+                    cmd_vel = (0.0, 0.0, wz)
+            else:  # SETTLING
+                cmd_vel = ZERO
+                if abs(linear) < 0.04 and abs(angular) < 0.05:
+                    if rest_at is None:
+                        rest_at = now
+                    elif now - rest_at >= a.hold_sec:
+                        with mutex:
+                            report.update(outcome='SUCCEEDED', reason='Nav2 goal reached and settled')
+                        break
+                else:
+                    rest_at = None
+
+            with mutex:
+                command.update(at=time.monotonic(), velocity=cmd_vel, ready=True)
+                report['final_error'] = {'position_m': dist, 'heading_rad': yaw_err}
+
+            ev = {
+                'state': phase,
+                'reason': '',
+                'body_pose': pose,
+                'command': list(cmd_vel),
+                'at': now,
+                'goal_error': {'position_m': dist, 'heading_rad': yaw_err},
+                'measured_linear': linear,
+                'measured_angular': angular,
+                'mission_id': os.environ.get('EMBUDDY_MISSION_ID'),
+                'execute': a.execute,
+                'map_version': bundle['map_version'],
+                'path': path_xy[::max(1, len(path_xy) // 100)],
+            }
+            status_pub.publish(String(data=json.dumps(ev)))
+
+        if time.monotonic() >= run_deadline and report['outcome'] == 'RUNNING':
+            with mutex:
+                report.update(outcome='STOPPED', reason='Nav2 mission timeout')
+    except SystemExit:
+        pass
+    except Exception as exc:
+        with mutex:
+            report.update(outcome='ERROR', reason=repr(exc))
+    finally:
+        quit_ev.set()
+        with mutex:
+            command.update(at=time.monotonic(), velocity=ZERO, ready=False)
+        done_ev.set()
+        writer_thread.join(timeout=5.0)
+        nav2.cancel_follow()
+        nav2.close()
+        node.destroy_node()
+        rclpy.shutdown()
+        lockfile.close()
+        for sig, hdl in old_sigs.items():
+            signal.signal(sig, hdl)
+        a.output.parent.mkdir(parents=True, exist_ok=True)
+        a.output.write_text(json.dumps(report, indent=2))
+    print(json.dumps({k: v for k, v in report.items() if k not in ('events', 'planned_path')}), flush=True)
+    return 0 if report['outcome'] in ('SUCCEEDED', 'TRIAL_READY') else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
