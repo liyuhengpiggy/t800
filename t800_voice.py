@@ -303,7 +303,22 @@ def player(sink, rate):
         yield process.stdin
 
 
-def write_audio(output, pcm, interrupted=None):
+def _boost_playback_pcm(pcm: bytes, gain: float = 2.6) -> bytes:
+    """与导览讲解词保持一致的软限幅响度增强（防止爆音同时统一大音量）。"""
+    if not pcm or len(pcm) < 2:
+        return pcm
+    try:
+        import numpy as np
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        boosted = np.tanh(samples * gain) * 0.96
+        return np.clip(boosted * 32767.0, -32768, 32767).astype("<i2").tobytes()
+    except Exception:
+        return pcm
+
+
+def write_audio(output, pcm, interrupted=None, boost=True):
+    if boost:
+        pcm = _boost_playback_pcm(pcm)
     pending = memoryview(pcm)
     while pending and not (interrupted and interrupted.is_set()):
         try:
@@ -347,15 +362,25 @@ def interruptible_player(sink, rate, watcher, interrupted, errors):
             worker.join(timeout=3)
 
 
-_HELLO_PCM_CACHE = None
+_HELLO_AUDIO_CACHE = None
 _SEARCHING_WAV_CACHE = None
+WAKE_HELLO_WAV = Path("/home/ubuntu/embuddy_ws/data/tts_cache/wake_hello_ethan.wav")
 
 
-def _get_hello_pcm():
-    global _HELLO_PCM_CACHE
-    if _HELLO_PCM_CACHE is None:
-        _HELLO_PCM_CACHE = zlib.decompress(base64.b64decode(HELLO_PCM))
-    return _HELLO_PCM_CACHE
+def _get_hello_audio():
+    global _HELLO_AUDIO_CACHE
+    if _HELLO_AUDIO_CACHE is None:
+        if WAKE_HELLO_WAV.is_file() and WAKE_HELLO_WAV.stat().st_size > 1000:
+            with wave.open(str(WAKE_HELLO_WAV), "rb") as audio_file:
+                # 已经由 tour_guide_gestures 统一做过 Ethan 男声 + 响度增强
+                _HELLO_AUDIO_CACHE = (
+                    audio_file.getframerate(),
+                    audio_file.readframes(audio_file.getnframes()),
+                    False,
+                )
+        else:
+            _HELLO_AUDIO_CACHE = (INPUT_RATE, zlib.decompress(base64.b64decode(HELLO_PCM)), True)
+    return _HELLO_AUDIO_CACHE
 
 
 def _get_searching_audio():
@@ -369,15 +394,15 @@ def _get_searching_audio():
 
 
 def say_hello(sink, watcher=None):
-    pcm = _get_hello_pcm()
+    rate, pcm, need_boost = _get_hello_audio()
     if watcher is None:
-        with player(sink, INPUT_RATE) as output:
-            write_audio(output, pcm)
+        with player(sink, rate) as output:
+            write_audio(output, pcm, boost=need_boost)
         return
     interrupted = Event()
     errors = Queue()
-    with interruptible_player(sink, INPUT_RATE, watcher, interrupted, errors) as output:
-        write_audio(output, pcm, interrupted)
+    with interruptible_player(sink, rate, watcher, interrupted, errors) as output:
+        write_audio(output, pcm, interrupted, boost=need_boost)
     if not errors.empty():
         raise errors.get_nowait()
 

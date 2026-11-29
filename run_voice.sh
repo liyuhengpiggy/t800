@@ -26,9 +26,9 @@ if [ -r "$HOME/.zenative_env" ]; then
 fi
 
 # 扬声器拉满：T800 的 USB DAC 硬件满格 56 只有 -8dB，PulseAudio 设 150%(+10.5dB) 补足音量。
-amixer -c 0 sset 'PCM' 56 >/dev/null 2>&1
+amixer -c 0 sset 'PCM' 100% unmute >/dev/null 2>&1
 pactl set-sink-mute @DEFAULT_SINK@ 0 2>/dev/null
-pactl set-sink-volume @DEFAULT_SINK@ 150% 2>/dev/null
+pactl set-sink-volume @DEFAULT_SINK@ 200% 2>/dev/null
 
 # 麦克风拉到 153%。出厂只有 33%(-28.6dB)，等于把声音压掉约 27 倍，
 # 不拉满就必须贴着机器人说话。实测 ch3 说话峰值：
