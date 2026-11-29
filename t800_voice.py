@@ -624,7 +624,7 @@ def configure(socket, model, *, enable_zenative=False):
         session["voice"] = "Ethan"
     else:
         input_format.update(sample_format="s16le", channels=1, packing="interleaved", channel_layout="mono")
-        output["voice"] = "Tina"
+        output["voice"] = "Ethan"
     send(socket, "session.update", session=session)
     wait_for(socket, "session.updated")
 

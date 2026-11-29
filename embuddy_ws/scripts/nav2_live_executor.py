@@ -739,10 +739,13 @@ def main():
                                 except Exception:
                                     pass
                         break
-            # Allow DDS publisher cleanup and refresh joint reference before next leg
-            settle_end = time.monotonic() + 0.5
+            # Wait just until DDS publisher clears (typically ~0.2s) and refresh joint reference
+            settle_start = time.monotonic()
+            settle_end = settle_start + 0.8
             while time.monotonic() < settle_end and not quit_ev.is_set():
                 pump_nav2()
+                if time.monotonic() - settle_start >= 0.2 and not graph():
+                    break
             with mutex:
                 s_ref = dict(data)
             if 'joints' in s_ref and 'feedback' in s_ref:
@@ -870,10 +873,12 @@ def main():
                         cmd_vel = (0.0, 0.0, wz)
                 else:  # SETTLING
                     cmd_vel = ZERO
+                    has_script = bool((point.get('speech_text') or '').strip() or (point.get('gesture') or '').strip())
+                    effective_hold = min(a.hold_sec, 0.8) if has_script else a.hold_sec
                     if abs(linear) < 0.04 and abs(angular) < 0.05:
                         if rest_at is None:
                             rest_at = now
-                        elif now - rest_at >= a.hold_sec:
+                        elif now - rest_at >= effective_hold:
                             leg_outcome = 'SUCCEEDED'
                             leg_reason = 'Nav2 goal reached and settled'
                             break

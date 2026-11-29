@@ -13,10 +13,14 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+import wave
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
+
+import numpy as np
 
 import rclpy
 from rclpy.node import Node
@@ -47,9 +51,9 @@ DEFAULT_UPPER_STIFFNESS = [
 ]
 DEFAULT_UPPER_DAMPING = [
     10.0,
-    1.0, 1.0, 1.0, 1.0, 1.0,
-    1.0, 1.0, 1.0, 1.0, 1.0,
-    3.0, 3.0,
+    1.6, 1.6, 1.6, 1.6, 1.6,
+    1.6, 1.6, 1.6, 1.6, 1.6,
+    3.5, 3.5,
 ]
 
 HAND_STIFFNESS = [5.0] * 14
@@ -101,10 +105,39 @@ POSE_NEUTRAL = [
 TTS_CACHE_DIR = Path("/tmp/tour_tts_cache")
 
 
-class VoiceSpeaker:
-    """百炼 qwen3-tts-flash 语音播报（带本地 WAV 缓存，重复循环零延迟）"""
+class _SpeechFinished(Exception):
+    """内部控制信号：语音播报结束，立即优雅收手归位"""
 
-    def __init__(self, voice: str = "Cherry", enabled: bool = True):
+
+def _boost_wav_loudness(wav_path: Path, gain: float = 2.6) -> None:
+    """对 16-bit PCM WAV 做软限幅响度增强，兼顾展厅大音量与防破音"""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            params = wf.getparams()
+            if params.sampwidth != 2:
+                return
+            raw = wf.readframes(params.nframes)
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if samples.size == 0:
+            return
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        # 动态目标 RMS ~0.34（响亮清晰），配合 tanh 软限幅杜绝硬削波爆音
+        auto_gain = min(4.2, max(gain, 0.34 / max(rms, 0.02)))
+        boosted = np.tanh(samples * auto_gain) * 0.96
+        out = np.clip(boosted * 32767.0, -32768, 32767).astype(np.int16)
+        tmp = wav_path.with_suffix(".loud.tmp")
+        with wave.open(str(tmp), "wb") as wf:
+            wf.setparams(params)
+            wf.writeframes(out.tobytes())
+        tmp.replace(wav_path)
+    except Exception as exc:
+        print(f"[TTS] 响度增强跳过: {exc}", flush=True)
+
+
+class VoiceSpeaker:
+    """百炼 qwen3-tts-flash 语音播报（默认清晰男声 Ethan，满音量 + 响度增强 + 本地缓存）"""
+
+    def __init__(self, voice: str = "Ethan", enabled: bool = True):
         self.voice = voice
         self.enabled = enabled
         self.api_key = ""
@@ -115,15 +148,15 @@ class VoiceSpeaker:
             else:
                 self.api_key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
             TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["amixer", "-c", "0", "sset", "PCM", "56"],
+            subprocess.run(["amixer", "-c", "0", "sset", "PCM", "100%", "unmute"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "150%"],
+            subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "200%"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _synthesize_to_file(self, text: str) -> Optional[Path]:
-        digest = hashlib.md5(f"{self.voice}:{text}".encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.md5(f"v2_loud:{self.voice}:{text}".encode("utf-8")).hexdigest()[:12]
         wav_path = TTS_CACHE_DIR / f"{digest}.wav"
         if wav_path.is_file() and wav_path.stat().st_size > 1000:
             return wav_path
@@ -152,21 +185,30 @@ class VoiceSpeaker:
                 return None
             tmp_path = wav_path.with_suffix(".tmp")
             urllib.request.urlretrieve(audio_url, tmp_path)
+            _boost_wav_loudness(tmp_path)
             tmp_path.replace(wav_path)
             return wav_path
         except Exception as exc:
             print(f"[TTS] 合成失败 ({text}): {exc}", flush=True)
             return None
 
+    def prepare(self, text: str) -> Optional[Path]:
+        if not self.enabled or not text.strip():
+            return None
+        return self._synthesize_to_file(text.strip())
+
+    def play_wav(self, wav_path: Optional[Path]) -> None:
+        if wav_path is None or not wav_path.is_file():
+            return
+        subprocess.run(["paplay", str(wav_path)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def speak(self, text: str) -> None:
         print(f"[语音播报] {text}", flush=True)
         if not self.enabled:
             return
         wav_path = self._synthesize_to_file(text)
-        if wav_path is None:
-            return
-        subprocess.run(["paplay", str(wav_path)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.play_wav(wav_path)
 
 
 class TourGestureController(Node):
@@ -175,6 +217,9 @@ class TourGestureController(Node):
     def __init__(self, speaker: VoiceSpeaker):
         super().__init__("tour_guide_gesture_controller")
         self.speaker = speaker
+        self.speech_done_event: Optional[threading.Event] = None
+        self.suppress_neutral: bool = False
+        self.is_neutral: bool = True
 
         req_qos = QoSProfile(
             depth=1,
@@ -268,12 +313,17 @@ class TourGestureController(Node):
         use_gravity_compensation: bool = True,
     ) -> None:
         """下发单段关节轨迹并同步等待执行完成"""
+        if self.speech_done_event is not None and self.speech_done_event.is_set():
+            raise _SpeechFinished()
         t0 = time.monotonic()
         while rclpy.ok() and (self._plan_state is None or self._plan_state.status != JointMotionPlanState.IDLE):
             rclpy.spin_once(self, timeout_sec=0.02)
+            if self.speech_done_event is not None and self.speech_done_event.is_set():
+                raise _SpeechFinished()
             if time.monotonic() - t0 > 5.0:
                 raise RuntimeError("等待规划器 IDLE 超时")
 
+        self.is_neutral = False
         next_id = int(self._plan_state.request_id) + 1
         msg = JointMotionPlanRequest()
         msg.request_id = next_id
@@ -295,6 +345,8 @@ class TourGestureController(Node):
             if st == JointMotionPlanState.EXECUTING:
                 seen_exec = True
             elif seen_exec and st == JointMotionPlanState.IDLE:
+                if self.speech_done_event is not None and self.speech_done_event.is_set():
+                    raise _SpeechFinished()
                 return
         if not seen_exec:
             raise RuntimeError(f"规划器未进入 EXECUTING (request_id={next_id})")
@@ -342,9 +394,13 @@ class TourGestureController(Node):
         )
 
     def hold(self, seconds: float) -> None:
-        end = time.monotonic() + seconds
+        # 语音同步模式下适度压缩静态停顿，动作过渡更自然连贯
+        effective = seconds * 0.55 if self.suppress_neutral else seconds
+        end = time.monotonic() + effective
         while rclpy.ok() and time.monotonic() < end:
-            rclpy.spin_once(self, timeout_sec=0.05)
+            if self.speech_done_event is not None and self.speech_done_event.is_set():
+                raise _SpeechFinished()
+            rclpy.spin_once(self, timeout_sec=0.02)
 
 
 # =====================================================================
@@ -361,9 +417,17 @@ def action_relax_hands(ctrl: TourGestureController, duration: float = 1.2) -> No
     ctrl.move_hands(LEFT_HAND_RELAXED, RIGHT_HAND_RELAXED, duration=duration)
 
 
-def action_neutral(ctrl: TourGestureController, duration: float = 1.6) -> None:
-    """回到自然站立中立姿（双手自然微曲）"""
-    ctrl.move_pose(POSE_NEUTRAL, LEFT_HAND_RELAXED, RIGHT_HAND_RELAXED, duration=duration)
+def action_neutral(ctrl: TourGestureController, duration: float = 1.2, force: bool = False) -> None:
+    """回到自然站立中立姿（组合动作连续期间自动跳过，避免垂手顿挫）"""
+    if ctrl.suppress_neutral and not force:
+        return
+    prev_ev = ctrl.speech_done_event
+    ctrl.speech_done_event = None
+    try:
+        ctrl.move_pose(POSE_NEUTRAL, LEFT_HAND_RELAXED, RIGHT_HAND_RELAXED, duration=duration)
+        ctrl.is_neutral = True
+    finally:
+        ctrl.speech_done_event = prev_ev
 
 
 # =====================================================================
@@ -781,6 +845,71 @@ TOUR_ACTIONS: List[Tuple[str, str, Callable[[TourGestureController], None]]] = [
 ]
 
 
+FOLLOWUP_COMBO = {
+    "wave": ["explain", "welcome_open"],
+    "welcome_open": ["explain", "wave"],
+    "present_right": ["explain", "point_right"],
+    "present_left": ["explain", "point_left"],
+    "point_right": ["explain", "present_right"],
+    "point_left": ["explain", "present_left"],
+    "point_up": ["explain", "point_up"],
+    "explain": ["count_points", "explain"],
+    "count_points": ["explain", "count_points"],
+    "farewell_wave": ["hand_on_chest", "farewell_wave"],
+    "bow_greet": ["hand_on_chest", "explain"],
+    "hand_on_chest": ["explain", "welcome_open"],
+}
+
+
+def _run_action_synced_with_speech(
+    ctrl: TourGestureController,
+    key: str,
+    cn_name: str,
+    fn: Callable[[TourGestureController], None],
+    speech_text: str,
+    action_map: dict,
+) -> None:
+    """先起手动作 -> 0.45s 后开始播报 -> 动作自动组合/重复匹配语音时长 -> 语音结束立刻平滑收手归位"""
+    wav_path = ctrl.speaker.prepare(speech_text)
+    if wav_path is None:
+        print(f"[执行动作] {key} ({cn_name})（无音频，仅执行主动作）", flush=True)
+        fn(ctrl)
+        return
+
+    speech_done = threading.Event()
+
+    def _play_worker():
+        try:
+            # 先让手臂起手 0.45s，再响起清晰男声讲解
+            time.sleep(0.45)
+            print(f"[语音播报] {speech_text}", flush=True)
+            ctrl.speaker.play_wav(wav_path)
+        finally:
+            speech_done.set()
+
+    combo_keys = [key] + FOLLOWUP_COMBO.get(key, ["explain", key])
+    combo_fns = [(k, action_map[k]) for k in combo_keys if k in action_map]
+
+    ctrl.speech_done_event = speech_done
+    ctrl.suppress_neutral = True
+    player = threading.Thread(target=_play_worker, daemon=True)
+    player.start()
+    try:
+        idx = 0
+        while rclpy.ok() and not speech_done.is_set():
+            ckey, cfn = combo_fns[idx % len(combo_fns)]
+            print(f"[同步动作] {ckey} (第 {idx + 1} 段)", flush=True)
+            cfn(ctrl)
+            idx += 1
+    except _SpeechFinished:
+        print("[同步停止] 讲解词播报结束，动作同步收手归位", flush=True)
+    finally:
+        ctrl.speech_done_event = None
+        ctrl.suppress_neutral = False
+        player.join(timeout=2.0)
+        action_neutral(ctrl, duration=1.0, force=True)
+
+
 def run_tour_loop(
     ctrl: TourGestureController,
     actions: List[Tuple[str, str, Callable[[TourGestureController], None]]],
@@ -789,8 +918,11 @@ def run_tour_loop(
     announce: bool = True,
     speech_text: str = "",
 ) -> None:
-    """循环执行导览动作；支持自定义台词播报或在每个动作前播报“下一个是XX动作”"""
-    action_neutral(ctrl, duration=1.4)
+    """循环执行导览动作；带自定义台词时自动与语音时长同步（先动作后发声、说完同步收手）"""
+    action_map = {k: f for k, _, f in TOUR_ACTIONS}
+    # 带自定义讲解词的单次站点表演：省略开头多余回中，切入模式后直接起手，过渡更丝滑
+    if not speech_text:
+        action_neutral(ctrl, duration=1.2, force=True)
     round_idx = 0
     while rclpy.ok():
         round_idx += 1
@@ -799,12 +931,13 @@ def run_tour_loop(
             if not rclpy.ok():
                 return
             if speech_text:
-                ctrl.speaker.speak(speech_text)
-            elif announce:
-                ctrl.speaker.speak(f"下一个是{cn_name}")
-            print(f"[执行动作] {key} ({cn_name})", flush=True)
-            fn(ctrl)
-            ctrl.hold(pause_sec)
+                _run_action_synced_with_speech(ctrl, key, cn_name, fn, speech_text, action_map)
+            else:
+                if announce:
+                    ctrl.speaker.speak(f"下一个是{cn_name}")
+                print(f"[执行动作] {key} ({cn_name})", flush=True)
+                fn(ctrl)
+                ctrl.hold(pause_sec)
         if loops > 0 and round_idx >= loops:
             break
 
@@ -820,7 +953,8 @@ def main():
         choices=["all", "none"] + [a[0] for a in TOUR_ACTIONS],
         help="执行全部循环、仅语音(none)或指定单个动作",
     )
-    parser.add_argument("--speech", type=str, default="", help="自定义语音台词（设置后替代默认“下一个是XX动作”）")
+    parser.add_argument("--speech", type=str, default="", help="自定义语音台词（设置后与动作时长同步）")
+    parser.add_argument("--voice", type=str, default="Ethan", help="TTS 音色（默认 Ethan 男声）")
     parser.add_argument("--no-announce", action="store_true", help="不播报默认的“下一个是XX动作”")
     parser.add_argument("--pause", type=float, default=0.8, help="动作间隔停顿秒数")
     parser.add_argument("--no-voice", action="store_true", help="禁用语音播报")
@@ -836,7 +970,7 @@ def main():
             print(f"{i:2d}. {key:<18s} | {cn_name:<12s} | {fn.__name__}")
         return
 
-    speaker = VoiceSpeaker(enabled=not args.no_voice)
+    speaker = VoiceSpeaker(voice=args.voice, enabled=not args.no_voice)
 
     # 仅语音播报模式（不连接 ROS2 运控，不移动机器人）
     if args.action == "none":
@@ -862,7 +996,8 @@ def main():
         print("\n[停止] 收到中断，正在平滑复位...", flush=True)
     finally:
         try:
-            action_neutral(ctrl, duration=1.5)
+            if not ctrl.is_neutral:
+                action_neutral(ctrl, duration=1.0, force=True)
         except Exception:
             pass
         if not args.keep_balance:
