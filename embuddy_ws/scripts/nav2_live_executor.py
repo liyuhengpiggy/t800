@@ -62,7 +62,7 @@ def adapt_nav2_cmd(vx, wz, dist_to_goal, measured_linear, coast_lead=0.65):
     if abs(wz) > 0.03:
         if cmd_x > 0.0:
             # Smooth proportional steering while walking (no deadband jump)
-            mag = min(0.40, abs(wz) * 0.85)
+            mag = min(0.42, abs(wz) * 0.90)
         else:
             # In-place rotation needs >= 0.52 to break rl_basic stepping deadband
             mag = min(0.62, 0.52 + (min(abs(wz), 0.45) / 0.45) * 0.10)
@@ -174,14 +174,14 @@ class LiveNav2Stack:
                     'FollowPath': {
                         'plugin': 'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController',
                         'desired_linear_vel': 0.50,
-                        'lookahead_dist': 0.90,
-                        'min_lookahead_dist': 0.70,
-                        'max_lookahead_dist': 1.40,
+                        'lookahead_dist': 0.95,
+                        'min_lookahead_dist': 0.75,
+                        'max_lookahead_dist': 1.50,
                         'lookahead_time': 1.6,
                         'use_velocity_scaled_lookahead_dist': True,
                         'use_rotate_to_heading': True,
                         'rotate_to_heading_angular_vel': 0.42,
-                        'rotate_to_heading_min_angle': 0.65,
+                        'rotate_to_heading_min_angle': 1.00,
                         'min_approach_linear_velocity': 0.20,
                         'use_collision_detection': True,
                         'max_allowed_time_to_collision_up_to_carrot': 1.2,
@@ -341,6 +341,8 @@ def main():
     p.add_argument('--hold-sec', type=float, default=1.5)
     p.add_argument('--seconds', type=float, default=90.0)
     p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--route-request', type=Path, default=None)
+    p.add_argument('--progress-output', type=Path, default=None)
     # Accept and ignore legacy flags passed by route_execution
     p.add_argument('--saved-point', action='store_true')
     p.add_argument('--guided-tour', action='store_true')
@@ -654,7 +656,102 @@ def main():
             pose, stamp, trans, z_val = current_body_pose(s)
             publish_nav2_state(pose, 0.0, 0.0, transform_points(xyz_view(s['cloud']['message']), trans))
 
-        path = nav2.plan(pose, a.goal)
+        # Build waypoint list (single goal or multi-stop --route-request)
+        if a.route_request and a.route_request.is_file():
+            route_req = json.loads(a.route_request.read_text())
+            waypoints = list(route_req.get('points') or [])
+            if not waypoints:
+                raise RuntimeError('Empty route request')
+        else:
+            waypoints = [{'id': 1, 'name': 'goal', 'x': a.goal[0], 'y': a.goal[1], 'yaw': a.goal[2]}]
+
+        results = []
+        arrival_events = []
+        last_progress_write = [0.0]
+
+        def write_progress(target_idx, state_name, reason_text='', force=False):
+            if not a.progress_output:
+                return
+            now_p = time.monotonic()
+            if not force and now_p - last_progress_write[0] < 0.40:
+                return
+            last_progress_write[0] = now_p
+            with mutex:
+                mc = bool(report['motion_commands'])
+            payload_p = {
+                'target_index': target_idx,
+                'state': state_name,
+                'reason': reason_text,
+                'results': results,
+                'arrival_events': arrival_events,
+                'recovery_events': [],
+                'motion_commands': mc,
+            }
+            tmp = a.progress_output.with_suffix('.tmp')
+            tmp.write_text(json.dumps(payload_p, ensure_ascii=False))
+            tmp.replace(a.progress_output)
+
+        def perform_station_script(point, target_idx):
+            nonlocal reference
+            speech = str(point.get('speech_text', '') or '').strip()
+            gesture = str(point.get('gesture', '') or '').strip()
+            if not speech and not gesture:
+                return
+            script = root / 'scripts/tour_guide_gestures.py'
+            if not script.is_file():
+                return
+            # Pause BodyVelCmd writer while performing upper-body gesture & speech
+            with mutex:
+                command.update(at=time.monotonic(), velocity=ZERO, ready=False)
+            if pub:
+                for _ in range(15):
+                    emit(ZERO)
+                    time.sleep(0.01)
+            st_name = point.get('name', str(point.get('id', target_idx)))
+            write_progress(target_idx, 'PERFORMING', f'站点「{st_name}」正在执行讲解与动作', force=True)
+            cmd = ['python3', '-u', str(script), '--action', gesture or 'none', '--loops', '1', '--no-announce']
+            if speech:
+                cmd += ['--speech', speech]
+            uid = os.getuid()
+            env = dict(os.environ)
+            env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{uid}')
+            env.setdefault('PULSE_SERVER', f'unix:/run/user/{uid}/pulse/native')
+            shell_cmd = 'source /opt/ros/humble/setup.bash && source /app/applications/install/setup.bash && exec ' + ' '.join(
+                "'" + arg.replace("'", "'\"'\"'") + "'" for arg in cmd
+            )
+            log_path = a.output.parent / f"station_{point.get('id', target_idx)}_perform.log"
+            with log_path.open('w') as log:
+                proc = subprocess.Popen(
+                    ['bash', '-lc', shell_cmd], cwd=root, env=env,
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+                p_deadline = time.monotonic() + 90.0
+                while proc.poll() is None:
+                    pump_nav2()
+                    if quit_ev.is_set() or time.monotonic() > p_deadline:
+                        if proc.poll() is None:
+                            try:
+                                os.killpg(proc.pid, signal.SIGINT)
+                                proc.wait(timeout=8)
+                            except Exception:
+                                try:
+                                    os.killpg(proc.pid, signal.SIGTERM)
+                                except Exception:
+                                    pass
+                        break
+            # Allow DDS publisher cleanup and refresh joint reference before next leg
+            settle_end = time.monotonic() + 0.5
+            while time.monotonic() < settle_end and not quit_ev.is_set():
+                pump_nav2()
+            with mutex:
+                s_ref = dict(data)
+            if 'joints' in s_ref and 'feedback' in s_ref:
+                reference = {k: list(s_ref[k]['position']) for k in ('joints', 'feedback')}
+            history.clear()
+
+        # Plan first waypoint to verify connectivity (and return early on dry-run)
+        first_goal = [float(waypoints[0]['x']), float(waypoints[0]['y']), float(waypoints[0]['yaw'])]
+        path = nav2.plan(pose, first_goal)
         path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
         with mutex:
             report['planned_path'] = path_xy
@@ -664,124 +761,196 @@ def main():
                 report.update(outcome='TRIAL_READY', reason='Nav2 SmacPlanner2D path verified (dry run)')
             return 0
 
-        # 2. Active Nav2 closed-loop following + final alignment
-        nav2.start_follow(path)
-        turn_ctrl = PredictiveTurn(revalidate_progress=True)
-        phase = 'NAV2_FOLLOWING'
-        rest_at = None
-        run_deadline = time.monotonic() + a.seconds
-        replans = 0
-        last_tick = time.monotonic()
-
+        # 2. Persistent Nav2 multi-stop loop (zero Nav2 restart between stations)
         with mutex:
             report['outcome'] = 'RUNNING'
+            report['results'] = results
+            report['arrival_events'] = arrival_events
 
-        while not quit_ev.is_set() and time.monotonic() < run_deadline:
-            rclpy.spin_once(node, timeout_sec=0.02)
-            now = time.monotonic()
-            if now - last_tick < 0.08:
-                continue
-            last_tick = now
-            with mutex:
-                s = dict(data)
-                nc = dict(nav2_cmd)
-            reason = gate(s, now, True)
-            if reason:
-                with mutex:
-                    report.update(outcome='ABORTED', reason=reason)
+        all_succeeded = True
+        for st_idx, point in enumerate(waypoints, 1):
+            if quit_ev.is_set():
+                all_succeeded = False
                 break
-            pose, stamp, trans, z_val = current_body_pose(s)
-            if history:
-                fault, _ = pose_step_fault(history[-1][1], pose, history[-1][2], stamp, history[-1][3], trans, z_val)
-                if fault:
+            goal = [float(point['x']), float(point['y']), float(point['yaw'])]
+            st_name = point.get('name', str(point.get('id', st_idx)))
+            write_progress(st_idx, 'NAV2_FOLLOWING', f'正在前往站点「{st_name}」', force=True)
+
+            if st_idx > 1:
+                # Re-read latest pose and plan immediately on the warm Nav2 stack (<0.1s)
+                with mutex:
+                    s = dict(data)
+                pose, stamp, trans, z_val = current_body_pose(s)
+                publish_nav2_state(pose, 0.0, 0.0, transform_points(xyz_view(s['cloud']['message']), trans))
+                path = nav2.plan(pose, goal)
+                path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
+                with mutex:
+                    report['planned_path'] = path_xy
+
+            nav2.start_follow(path)
+            turn_ctrl = PredictiveTurn(revalidate_progress=True)
+            phase = 'NAV2_FOLLOWING'
+            rest_at = None
+            run_deadline = time.monotonic() + a.seconds
+            replans = 0
+            last_tick = time.monotonic()
+            leg_outcome = 'RUNNING'
+            leg_reason = ''
+            leg_error = {'position_m': float('inf'), 'heading_rad': 0.0}
+
+            while not quit_ev.is_set() and time.monotonic() < run_deadline:
+                rclpy.spin_once(node, timeout_sec=0.02)
+                now = time.monotonic()
+                if now - last_tick < 0.08:
+                    continue
+                last_tick = now
+                with mutex:
+                    s = dict(data)
+                    nc = dict(nav2_cmd)
+                reason = gate(s, now, True)
+                if reason:
+                    leg_outcome = 'ABORTED'
+                    leg_reason = reason
                     with mutex:
-                        report.update(outcome='ABORTED', reason=fault)
+                        report.update(outcome='ABORTED', reason=reason)
                     break
-                prior = min(history, key=lambda row: abs(row[0] - (now - 0.6)))
-                dt = max(0.05, now - prior[0])
-                linear = math.dist(pose[:2], prior[1][:2]) / dt
-                angular = wrap_angle(pose[2] - prior[1][2]) / dt
-            else:
-                linear = angular = 0.0
-            history.append((now, pose, stamp, trans.copy()))
-            pts = transform_points(xyz_view(s['cloud']['message']), trans)
-            publish_nav2_state(pose, linear, angular, pts)
-
-            dist = math.dist(pose[:2], a.goal[:2])
-            yaw_err = wrap_angle(a.goal[2] - pose[2])
-
-            if phase == 'NAV2_FOLLOWING':
-                if dist <= a.position_tolerance:
-                    nav2.cancel_follow()
-                    phase = 'ALIGNING' if abs(yaw_err) > a.heading_tolerance else 'SETTLING'
-                    turn_ctrl.reset()
-                    rest_at = None
-                    cmd_vel = ZERO
-                elif now - nc['at'] <= 0.6:
-                    cmd_vel = adapt_nav2_cmd(nc['vx'], nc['wz'], dist, linear, coast_lead=0.65)
-                else:
-                    # Nav2 stopped publishing (e.g. obstacle or finished early) -> try replan
-                    cmd_vel = ZERO
-                    if linear < 0.05 and replans < 2:
-                        replans += 1
-                        try:
-                            path = nav2.plan(pose, a.goal)
-                            path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
-                            nav2.start_follow(path)
-                        except Exception as exc:
-                            with mutex:
-                                report.update(outcome='STOPPED', reason=f'Nav2 replan failed: {exc}')
-                            break
-            elif phase == 'ALIGNING':
-                if abs(yaw_err) <= a.heading_tolerance and abs(angular) < 0.05:
-                    phase = 'SETTLING'
-                    rest_at = None
-                    cmd_vel = ZERO
-                else:
-                    wz = turn_ctrl.update(now, yaw_err, angular, a.heading_tolerance)
-                    cmd_vel = (0.0, 0.0, wz)
-            else:  # SETTLING
-                cmd_vel = ZERO
-                if abs(linear) < 0.04 and abs(angular) < 0.05:
-                    if rest_at is None:
-                        rest_at = now
-                    elif now - rest_at >= a.hold_sec:
+                pose, stamp, trans, z_val = current_body_pose(s)
+                if history:
+                    fault, _ = pose_step_fault(history[-1][1], pose, history[-1][2], stamp, history[-1][3], trans, z_val)
+                    if fault:
+                        leg_outcome = 'ABORTED'
+                        leg_reason = fault
                         with mutex:
-                            report.update(outcome='SUCCEEDED', reason='Nav2 goal reached and settled')
+                            report.update(outcome='ABORTED', reason=fault)
                         break
+                    prior = min(history, key=lambda row: abs(row[0] - (now - 0.6)))
+                    dt = max(0.05, now - prior[0])
+                    linear = math.dist(pose[:2], prior[1][:2]) / dt
+                    angular = wrap_angle(pose[2] - prior[1][2]) / dt
                 else:
-                    rest_at = None
+                    linear = angular = 0.0
+                history.append((now, pose, stamp, trans.copy()))
+                pts = transform_points(xyz_view(s['cloud']['message']), trans)
+                publish_nav2_state(pose, linear, angular, pts)
 
-            with mutex:
-                command.update(at=time.monotonic(), velocity=cmd_vel, ready=True)
-                report['final_error'] = {'position_m': dist, 'heading_rad': yaw_err}
+                dist = math.dist(pose[:2], goal[:2])
+                yaw_err = wrap_angle(goal[2] - pose[2])
+                leg_error = {'position_m': dist, 'heading_rad': yaw_err}
 
-            ev = {
-                'state': phase,
-                'reason': '',
-                'pose': pose,
-                'body_pose': pose,
-                'distance': dist,
-                'command': list(cmd_vel),
-                'nav2_cmd': [nc['vx'], nc['wz']],
-                'at': now,
-                'goal_error': {'position_m': dist, 'heading_rad': yaw_err},
-                'measured_linear': linear,
-                'measured_angular': angular,
-                'mission_id': os.environ.get('EMBUDDY_MISSION_ID'),
-                'execute': a.execute,
-                'map_version': bundle['map_version'],
-                'path': path_xy[::max(1, len(path_xy) // 100)],
-            }
-            status_pub.publish(String(data=json.dumps(ev)))
-            with mutex:
-                if not report['events'] or now - report['events'][-1]['at'] >= 0.20:
-                    ev_log = {k: v for k, v in ev.items() if k != 'path'}
-                    report['events'].append(ev_log)
+                if phase == 'NAV2_FOLLOWING':
+                    if dist <= a.position_tolerance:
+                        nav2.cancel_follow()
+                        phase = 'ALIGNING' if abs(yaw_err) > a.heading_tolerance else 'SETTLING'
+                        turn_ctrl.reset()
+                        rest_at = None
+                        cmd_vel = ZERO
+                    elif now - nc['at'] <= 0.6:
+                        cmd_vel = adapt_nav2_cmd(nc['vx'], nc['wz'], dist, linear, coast_lead=0.65)
+                    else:
+                        cmd_vel = ZERO
+                        if linear < 0.05 and replans < 2:
+                            replans += 1
+                            try:
+                                path = nav2.plan(pose, goal)
+                                path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
+                                nav2.start_follow(path)
+                            except Exception as exc:
+                                leg_outcome = 'STOPPED'
+                                leg_reason = f'Nav2 replan failed: {exc}'
+                                with mutex:
+                                    report.update(outcome='STOPPED', reason=leg_reason)
+                                break
+                elif phase == 'ALIGNING':
+                    if abs(yaw_err) <= a.heading_tolerance and abs(angular) < 0.05:
+                        phase = 'SETTLING'
+                        rest_at = None
+                        cmd_vel = ZERO
+                    else:
+                        wz = turn_ctrl.update(now, yaw_err, angular, a.heading_tolerance)
+                        cmd_vel = (0.0, 0.0, wz)
+                else:  # SETTLING
+                    cmd_vel = ZERO
+                    if abs(linear) < 0.04 and abs(angular) < 0.05:
+                        if rest_at is None:
+                            rest_at = now
+                        elif now - rest_at >= a.hold_sec:
+                            leg_outcome = 'SUCCEEDED'
+                            leg_reason = 'Nav2 goal reached and settled'
+                            break
+                    else:
+                        rest_at = None
 
-        if time.monotonic() >= run_deadline and report['outcome'] == 'RUNNING':
+                with mutex:
+                    command.update(at=time.monotonic(), velocity=cmd_vel, ready=True)
+                    report['final_error'] = leg_error
+
+                ev = {
+                    'state': phase,
+                    'reason': '',
+                    'pose': pose,
+                    'body_pose': pose,
+                    'distance': dist,
+                    'command': list(cmd_vel),
+                    'nav2_cmd': [nc['vx'], nc['wz']],
+                    'at': now,
+                    'goal_error': leg_error,
+                    'measured_linear': linear,
+                    'measured_angular': angular,
+                    'mission_id': os.environ.get('EMBUDDY_MISSION_ID'),
+                    'execute': a.execute,
+                    'map_version': bundle['map_version'],
+                    'target_index': st_idx,
+                    'target_name': st_name,
+                    'path': path_xy[::max(1, len(path_xy) // 100)],
+                }
+                status_pub.publish(String(data=json.dumps(ev)))
+                write_progress(st_idx, phase, f'正在前往站点「{st_name}」')
+                with mutex:
+                    if not report['events'] or now - report['events'][-1]['at'] >= 0.20:
+                        ev_log = {k: v for k, v in ev.items() if k != 'path'}
+                        report['events'].append(ev_log)
+
+            nav2.cancel_follow()
+            if leg_outcome == 'RUNNING' and time.monotonic() >= run_deadline:
+                leg_outcome = 'STOPPED'
+                leg_reason = 'Nav2 mission timeout'
+                with mutex:
+                    report.update(outcome='STOPPED', reason=leg_reason)
+
+            results.append({
+                'index': st_idx,
+                'point_id': point.get('id', st_idx),
+                'outcome': leg_outcome,
+                'final_error': leg_error,
+                'reason': leg_reason,
+            })
+
+            if leg_outcome != 'SUCCEEDED':
+                all_succeeded = False
+                write_progress(st_idx, leg_outcome, leg_reason, force=True)
+                break
+
+            arrival_events.append({
+                'point_id': point.get('id', st_idx),
+                'index': st_idx,
+                'at': time.time(),
+                'type': 'ARRIVED_AND_STOPPED',
+                'final_error': leg_error,
+            })
+            write_progress(st_idx, 'ARRIVED', f'站点「{st_name}」已到达并停稳', force=True)
+
+            if a.execute and not quit_ev.is_set():
+                perform_station_script(point, st_idx)
+
+        if all_succeeded and not quit_ev.is_set():
             with mutex:
-                report.update(outcome='STOPPED', reason='Nav2 mission timeout')
+                report.update(
+                    outcome='SUCCEEDED',
+                    reason='Nav2 全部站点已到达并完成讲解' if any((p.get('speech_text') or p.get('gesture')) for p in waypoints) else 'Nav2 goal reached and settled',
+                    results=results,
+                    arrival_events=arrival_events,
+                )
+            write_progress(len(waypoints), 'SUCCEEDED', report['reason'], force=True)
     except SystemExit:
         pass
     except Exception as exc:

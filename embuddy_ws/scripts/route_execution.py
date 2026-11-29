@@ -69,7 +69,7 @@ class RouteExecution:
     def work(self):
         try:
             has_scripts=any((p.get('speech_text') or p.get('gesture')) for p in self.data['points'])
-            if len(self.data['points'])>1 and not self.custom_runner and not has_scripts and self.data.get('controller')!='nav2':
+            if len(self.data['points'])>1 and not self.custom_runner and (self.data.get('controller')=='nav2' or not has_scripts):
                 self.work_continuous();return
             for index,point in enumerate(self.data['points'],1):
                 if self.cancel.is_set():break
@@ -138,6 +138,7 @@ class RouteExecution:
 
     def run_point(self,point,index,execute,continuous=False):
         output=Path(self.data['directory'])/(f'{index:03d}_'+('execute' if execute else 'check')+'.json')
+        progress=Path(self.data['directory'])/'progress.json'
         arrival=self.data.get('arrival_policy') or point
         if self.data.get('controller')=='nav2':
             nav2_args=['python3',str(self.root/'scripts/nav2_live_executor.py'),self.data['map_directory'],
@@ -145,6 +146,7 @@ class RouteExecution:
                 '--position-tolerance',str(arrival.get('position_tolerance_m',.8)),
                 '--heading-tolerance',str(arrival.get('yaw_tolerance_rad',math.radians(25))),
                 '--hold-sec',str(arrival.get('hold_sec',1.5)),'--output',str(output)]
+            if continuous:nav2_args+=['--route-request',str(Path(self.data['directory'])/'request.json'),'--progress-output',str(progress)]
             if execute:nav2_args.append('--execute')
             shell_cmd='source /home/ubuntu/embuddy_nav2_overlay/env.sh && exec ' + ' '.join(
                 "'" + arg.replace("'","'\"'\"'") + "'" for arg in nav2_args)
@@ -157,7 +159,6 @@ class RouteExecution:
                 '--hold-sec',str(arrival.get('hold_sec',1.5)),'--output',str(output)]
             if self.data.get('arrival_mode') in ('tour','saved'):args.append('--guided-tour')
             if self.data.get('controller')=='goal_seeking':args+=['--goal-seeking','--leg-evidence']
-            progress=Path(self.data['directory'])/'progress.json'
             if continuous:args+=['--route-request',str(Path(self.data['directory'])/'request.json'),'--progress-output',str(progress)]
             if execute:args.append('--execute')
         if self.cancel.is_set():return {'outcome':'CANCELLED','motion_commands':False}
