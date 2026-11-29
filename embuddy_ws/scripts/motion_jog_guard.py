@@ -48,12 +48,15 @@ def inhibit(snapshot, now, reference=None, commissioning=False):
     if not all(math.isfinite(v) for v in joints + command + pad['analog']):
         return 'nonfinite_feedback'
     def actual_limit(i):
-        return .10 if commissioning and i == 12 else .03
-    if any(abs(command[i]) > .03 or abs(joints[i] - command[i]) > actual_limit(i) for i in indices):
+        if commissioning:
+            return .25 if i == 12 else .10
+        return .06 if i == 12 else .05
+    cmd_limit = .10 if commissioning else .05
+    if any(abs(command[i]) > cmd_limit or abs(joints[i] - command[i]) > actual_limit(i) for i in indices):
         return 'head_or_waist_not_neutral'
     if reference:
         for name, current in [('joints', joints), ('feedback', command)]:
-            if any(abs(current[i] - reference[name][i]) > (actual_limit(i) if name=='joints' else .03) for i in indices):
+            if any(abs(current[i] - reference[name][i]) > (actual_limit(i) if name=='joints' else cmd_limit) for i in indices):
                 return 'head_or_waist_changed'
     return ''
 
