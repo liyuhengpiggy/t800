@@ -291,6 +291,24 @@ class LiveNav2Stack:
                 pass
             self.follow_handle = None
 
+    def clear_costmaps(self):
+        """清除全局与局部代价地图中的历史行人残影，防止行人走开后残留空气墙"""
+        try:
+            from nav2_msgs.srv import ClearEntireCostmap
+            for srv_name in (
+                '/global_costmap/clear_entirely_global_costmap',
+                '/local_costmap/clear_entirely_local_costmap',
+            ):
+                cli = self.node.create_client(ClearEntireCostmap, srv_name)
+                if cli.service_is_ready():
+                    try:
+                        self._wait(cli.call_async(ClearEntireCostmap.Request()), 2.0)
+                    except Exception:
+                        pass
+                self.node.destroy_client(cli)
+        except Exception:
+            pass
+
     def close(self):
         for proc in self.processes:
             if proc.poll() is None:
@@ -328,7 +346,7 @@ def main():
     p.add_argument('--position-tolerance', type=float, default=0.80)
     p.add_argument('--heading-tolerance', type=float, default=math.radians(25.0))
     p.add_argument('--hold-sec', type=float, default=1.5)
-    p.add_argument('--seconds', type=float, default=90.0)
+    p.add_argument('--seconds', type=float, default=180.0)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--route-request', type=Path, default=None)
     p.add_argument('--progress-output', type=Path, default=None)
@@ -350,7 +368,7 @@ def main():
     from embuddy_perception.head_mount_audit import base_to_imu
     import rclpy
     from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
-    from interface_protocol.msg import BodyVelCmd, GamepadKeys, JointCommand, JointState, MotionState
+    from interface_protocol.msg import BodyVelCmd, GamepadKeys, JointCommand, JointState, MotionState, MotionStateRequest
     from nav_msgs.msg import Odometry
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -373,7 +391,12 @@ def main():
     nav2_cmd = {'at': 0.0, 'vx': 0.0, 'wz': 0.0}
     quit_ev = threading.Event()
     done_ev = threading.Event()
-    command = {'at': 0.0, 'velocity': ZERO, 'ready': False}
+    command = {'at': 0.0, 'velocity': ZERO, 'ready': False, 'replanning': False}
+    SOFT_GATE_REASONS = {
+        'stale_pose', 'stale_transform', 'stale_localization', 'stale_cloud',
+        'source_pair_mismatch', 'fixed_joint_receipt_pair_mismatch', 'localization_invalid',
+    }
+    SOFT_FAULT_TOLERANCE_SEC = 3.0
     feedback_pairs = PoseTransformPairs()
     report = {
         'execute': a.execute,
@@ -547,6 +570,7 @@ def main():
     def writer():
         started = False
         previous = time.monotonic()
+        soft_fault_since = None
         while not done_ev.is_set() and not quit_ev.is_set():
             now = time.monotonic()
             with mutex:
@@ -554,14 +578,29 @@ def main():
                 c = dict(command)
             if c['ready']:
                 reason = gate(s, now, True)
-                if reason or now - c['at'] > 0.25 or now - previous > 0.08:
+                deadline_hit = (not c.get('replanning')) and (now - c['at'] > 0.35 or now - previous > 0.12)
+                if reason in SOFT_GATE_REASONS and not deadline_hit:
+                    # 瞬时感知抖动：立即发零速原地稳住，容忍 3.0s 内自动恢复，绝不因单帧卡顿终止导览
+                    if soft_fault_since is None:
+                        soft_fault_since = now
+                    if now - soft_fault_since <= SOFT_FAULT_TOLERANCE_SEC:
+                        emit(ZERO)
+                        started = True
+                        previous = now
+                        quit_ev.wait(0.01)
+                        continue
+                else:
+                    soft_fault_since = None
+                if reason or deadline_hit:
                     with mutex:
                         report.update(outcome='ABORTED', reason=reason or 'writer_or_controller_deadline')
                     quit_ev.set()
                     emit(ZERO)
                     break
-                emit(c['velocity'])
+                emit(ZERO if c.get('replanning') else c['velocity'])
                 started = True
+            else:
+                soft_fault_since = None
             previous = now
             quit_ev.wait(0.01)
         if started:
@@ -588,6 +627,9 @@ def main():
     def pump_nav2():
         rclpy.spin_once(node, timeout_sec=0.02)
         now = time.monotonic()
+        with mutex:
+            if command.get('replanning'):
+                command['at'] = now
         if now - last_tf_pub[0] < 0.05:
             return
         with mutex:
@@ -731,6 +773,25 @@ def main():
                                 except Exception:
                                     pass
                         break
+            # Ensure robot returned to rl_basic even if gesture subprocess exited abnormally
+            with mutex:
+                cur_mode = (data.get('motion') or {}).get('state')
+            if cur_mode != 'rl_basic' and not quit_ev.is_set():
+                try:
+                    req_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
+                    mode_pub = node.create_publisher(MotionStateRequest, '/motion/set_motion_state', req_qos)
+                    mreq = MotionStateRequest()
+                    mreq.target_motion_name = 'rl_basic'
+                    mode_pub.publish(mreq)
+                    wait_end = time.monotonic() + 3.0
+                    while time.monotonic() < wait_end and not quit_ev.is_set():
+                        pump_nav2()
+                        with mutex:
+                            if (data.get('motion') or {}).get('state') == 'rl_basic':
+                                break
+                    node.destroy_publisher(mode_pub)
+                except Exception:
+                    pass
             # Wait just until DDS publisher clears (typically ~0.2s) and refresh joint reference
             settle_start = time.monotonic()
             settle_end = settle_start + 0.8
@@ -795,9 +856,10 @@ def main():
             threading.Thread(target=prewarm_tts_async, daemon=True).start()
 
         def plan_with_retry(goal_pose, deadline_t, st_idx, st_name):
-            """规划路径；若面前暂时有行人挡路则自动等待并周期重规划绕行，不轻易中止导览"""
+            """规划路径；若面前暂时有行人挡路则自动清除残影并周期重规划绕行，不轻易中止导览"""
             last_try = 0.0
             blocked_since = None
+            fail_streak = 0
             while not quit_ev.is_set() and time.monotonic() < deadline_t:
                 pump_nav2()
                 now_t = time.monotonic()
@@ -811,8 +873,11 @@ def main():
                 try:
                     return nav2.plan(p_cur, goal_pose)
                 except Exception:
+                    fail_streak += 1
                     if blocked_since is None:
                         blocked_since = now_t
+                    if fail_streak % 2 == 0:
+                        nav2.clear_costmaps()
                     maybe_speak_blocked_prompt(blocked_since)
                     write_progress(st_idx, 'WAITING_PERSON', f'站点「{st_name}」前方有行人，正在自动绕行或等待让路')
             return None
@@ -862,7 +927,10 @@ def main():
             phase = 'NAV2_FOLLOWING'
             rest_at = None
             last_replan_at = 0.0
+            replan_fail_streak = 0
             blocked_since = None
+            soft_fault_since = None
+            max_deadline = run_deadline + 180.0
             last_tick = time.monotonic()
             leg_outcome = 'RUNNING'
             leg_reason = ''
@@ -873,17 +941,26 @@ def main():
                 now = time.monotonic()
                 if now - last_tick < 0.08:
                     continue
+                tick_dt = now - last_tick
                 last_tick = now
                 with mutex:
                     s = dict(data)
                     nc = dict(nav2_cmd)
                 reason = gate(s, now, True)
                 if reason:
+                    if reason in SOFT_GATE_REASONS:
+                        if soft_fault_since is None:
+                            soft_fault_since = now
+                        if now - soft_fault_since <= SOFT_FAULT_TOLERANCE_SEC:
+                            with mutex:
+                                command.update(at=time.monotonic(), velocity=ZERO, ready=True, replanning=False)
+                            continue
                     leg_outcome = 'ABORTED'
                     leg_reason = reason
                     with mutex:
                         report.update(outcome='ABORTED', reason=reason)
                     break
+                soft_fault_since = None
                 pose, stamp, trans, z_val = current_body_pose(s)
                 if history:
                     fault, _ = pose_step_fault(history[-1][1], pose, history[-1][2], stamp, history[-1][3], trans, z_val)
@@ -909,28 +986,44 @@ def main():
 
                 if phase == 'NAV2_FOLLOWING':
                     if dist <= a.position_tolerance:
+                        with mutex:
+                            command.update(at=time.monotonic(), velocity=ZERO, ready=True, replanning=True)
                         nav2.cancel_follow()
+                        with mutex:
+                            command.update(at=time.monotonic(), velocity=ZERO, ready=True, replanning=False)
                         phase = 'ALIGNING' if abs(yaw_err) > a.heading_tolerance else 'SETTLING'
                         turn_ctrl.reset()
                         rest_at = None
                         cmd_vel = ZERO
                     elif now - nc['at'] <= 0.6:
                         blocked_since = None
+                        replan_fail_streak = 0
                         cmd_vel = adapt_nav2_cmd(nc['vx'], nc['wz'], dist, linear, adapter_cfg=adapter_cfg)
                     else:
                         # Person or dynamic obstacle paused RPP -> continuously replan around them instead of aborting
                         cmd_vel = ZERO
                         if blocked_since is None:
                             blocked_since = now
+                        # Pause leg countdown while politely waiting for a moving person (capped by max_deadline)
+                        run_deadline = min(max_deadline, run_deadline + tick_dt)
                         maybe_speak_blocked_prompt(blocked_since)
                         if now - last_replan_at >= 0.8:
                             last_replan_at = now
+                            with mutex:
+                                command.update(at=time.monotonic(), velocity=ZERO, ready=True, replanning=True)
                             try:
+                                if replan_fail_streak >= 2:
+                                    nav2.clear_costmaps()
                                 path = nav2.plan(pose, goal)
                                 path_xy = [[p.pose.position.x, p.pose.position.y] for p in path.poses]
                                 nav2.start_follow(path)
+                                replan_fail_streak = 0
                             except Exception:
+                                replan_fail_streak += 1
                                 write_progress(st_idx, 'WAITING_PERSON', f'前方有行人，等待让路或绕行前往「{st_name}」')
+                            finally:
+                                with mutex:
+                                    command.update(at=time.monotonic(), velocity=ZERO, ready=True, replanning=False)
                 elif phase == 'ALIGNING':
                     if abs(yaw_err) <= a.heading_tolerance and abs(angular) < 0.05:
                         phase = 'SETTLING'

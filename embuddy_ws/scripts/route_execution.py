@@ -142,7 +142,7 @@ class RouteExecution:
         arrival=self.data.get('arrival_policy') or point
         if self.data.get('controller')=='nav2':
             nav2_args=['python3',str(self.root/'scripts/nav2_live_executor.py'),self.data['map_directory'],
-                '--goal',*[str(point[k]) for k in ['x','y','yaw']],'--seconds','90',
+                '--goal',*[str(point[k]) for k in ['x','y','yaw']],'--seconds','180',
                 '--position-tolerance',str(arrival.get('position_tolerance_m',.8)),
                 '--heading-tolerance',str(arrival.get('yaw_tolerance_rad',math.radians(25))),
                 '--hold-sec',str(arrival.get('hold_sec',1.5)),'--output',str(output)]
